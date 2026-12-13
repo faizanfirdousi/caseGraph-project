@@ -27,6 +27,16 @@ from casegraph.ingestion.extract import (
     ingest_incident_manifest,
 )
 from casegraph.ingestion.fictional_seed import fictional_seed_extractions
+from casegraph.ingestion.url_fetch import (
+    RateLimitExceededError,
+    ResolverFn,
+    RobotsDisallowedError,
+    SlidingWindowRateLimiter,
+    SSRFBlockedError,
+    URLFetchError,
+    default_dns_resolver,
+    fetch_url_draft,
+)
 from casegraph.reasoning.answer import Answerer
 from casegraph.reasoning.discrepancy import (
     detect_and_store_discrepancies,
@@ -102,6 +112,10 @@ class UpdateWorkspaceRequest(BaseModel):
     name: str | None = None
     description: str | None = None
     spend_cap_usd: float | None = None
+
+
+class FetchURLRequest(BaseModel):
+    url: str
 
 
 class WorkspaceState:
@@ -509,6 +523,9 @@ def create_app(
     state: WorkspaceState | None = None,
     manager: WorkspaceManager | None = None,
     llm_factory: Callable[[], Any] | None = None,
+    url_resolver: ResolverFn | None = None,
+    url_transport: Any | None = None,
+    fetch_rate_limit: int = 10,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -549,6 +566,7 @@ def create_app(
             await mgr.close_all()
 
     app = FastAPI(title="CaseGraph Workspace API", version="0.2.0", lifespan=lifespan)
+    fetch_limiter = SlidingWindowRateLimiter(max_requests=fetch_rate_limit, window_seconds=60.0)
 
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -996,6 +1014,35 @@ def create_app(
         workspace_id: str, discrepancy_id: str, req: ReviewRequest
     ) -> dict[str, Any]:
         return await _do_review(workspace_id, discrepancy_id, req)
+
+    @app.post("/workspaces/{workspace_id}/ingest/fetch")
+    async def ws_ingest_fetch(
+        workspace_id: str, req: FetchURLRequest, request: Request
+    ) -> dict[str, Any]:
+        mgr = _mgr()
+        try:
+            require_ingest_enabled()
+            meta = mgr.get_metadata(workspace_id)
+            if meta.status == "archived":
+                raise WorkspaceArchivedError(f"Workspace {workspace_id} is archived and read-only.")
+            client_ip = request.client.host if request.client else "unknown"
+            fetch_limiter.check_and_record(client_ip)
+            draft = await asyncio.to_thread(
+                fetch_url_draft,
+                req.url,
+                resolver=url_resolver or default_dns_resolver,
+                transport=url_transport,
+            )
+            draft["workspace_id"] = workspace_id
+            return draft
+        except HTTPException:
+            raise
+        except RateLimitExceededError as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+        except (SSRFBlockedError, RobotsDisallowedError, URLFetchError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise _map_job_error(exc) from exc
 
     @app.post("/workspaces/{workspace_id}/ingest/preview")
     async def ws_ingest_preview(workspace_id: str, request: Request) -> dict[str, Any]:

@@ -412,6 +412,7 @@ def inspect_articles(
             "published_at": pub_at,
             "canonical_url": canon_url,
             "author": author,
+            "retrieved_at": str(raw_art.get("retrieved_at") or "").strip() or None,
             "body": norm_body,
         }
         url = resolve_canonical_url(clean_art)

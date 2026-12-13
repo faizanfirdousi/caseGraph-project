@@ -212,11 +212,23 @@
       <div class="tabs" style="margin-bottom:12px;">
         <button class="tab active" id="mode-paste-btn">Paste</button>
         <button class="tab" id="mode-upload-btn">Upload files</button>
+        <button class="tab" id="mode-fetch-btn">Fetch URL</button>
       </div>
 
       <div id="ingest-paste-pane">
         <div id="paste-items-list"></div>
         <button class="secondary" id="add-paste-row-btn">+ Add another article</button>
+      </div>
+
+      <div id="ingest-fetch-pane" class="hidden">
+        <div class="field">
+          <label for="fetch-url-input">Article URL (http/https; ports 80/443; private/local IPs blocked)</label>
+          <div class="row">
+            <input id="fetch-url-input" type="text" placeholder="https://example.org/news/article" />
+            <button type="button" id="fetch-url-btn">Fetch &amp; Edit Draft</button>
+          </div>
+        </div>
+        <div class="meta">Fetched content opens as an editable draft so you can verify title, publisher, and published date before previewing or ingesting.</div>
       </div>
 
       <div id="ingest-upload-pane" class="hidden">
@@ -699,6 +711,7 @@
       const inPub = el("input", { className: "p-publisher", type: "text", placeholder: "News outlet / bulletin", value: prefill?.publisher || "" });
       const inPubAt = el("input", { className: "p-published", type: "text", placeholder: "2026-04-02 or 2026-04-02T14:30:00Z", value: prefill?.published_at || "" });
       const inUrl = el("input", { className: "p-url", type: "text", placeholder: "https://example.org/story", value: prefill?.canonical_url || "" });
+      const inAuthor = el("input", { className: "p-author", type: "text", placeholder: "Optional author", value: prefill?.author || "" });
       const inBody = el("textarea", { className: "p-body", rows: 4, placeholder: "Paste full article text...", value: prefill?.body || "" });
 
       let div;
@@ -726,9 +739,11 @@
           el("div", { className: "field" }, [el("label", null, "Published date (ISO) *"), inPubAt]),
           el("div", { className: "field" }, [el("label", null, "Canonical URL (optional)"), inUrl]),
         ]),
+        el("div", { className: "field" }, [el("label", null, "Author (optional)"), inAuthor]),
         el("div", { className: "field" }, [el("label", null, "Body text *"), inBody]),
       ]);
-      [inTitle, inPub, inPubAt, inUrl, inBody].forEach(inp => inp.addEventListener("input", invalidatePreview));
+      div.dataset.retrievedAt = prefill?.retrieved_at || "";
+      [inTitle, inPub, inPubAt, inUrl, inAuthor, inBody].forEach(inp => inp.addEventListener("input", invalidatePreview));
       list.appendChild(div);
     }
 
@@ -736,8 +751,10 @@
       ingestMode = mode;
       document.getElementById("mode-paste-btn").classList.toggle("active", mode === "paste");
       document.getElementById("mode-upload-btn").classList.toggle("active", mode === "upload");
+      document.getElementById("mode-fetch-btn").classList.toggle("active", mode === "fetch");
       document.getElementById("ingest-paste-pane").classList.toggle("hidden", mode !== "paste");
       document.getElementById("ingest-upload-pane").classList.toggle("hidden", mode !== "upload");
+      document.getElementById("ingest-fetch-pane").classList.toggle("hidden", mode !== "fetch");
       invalidatePreview();
     }
 
@@ -760,6 +777,8 @@
           publisher: r.querySelector(".p-publisher").value.trim(),
           published_at: r.querySelector(".p-published").value.trim(),
           canonical_url: r.querySelector(".p-url").value.trim() || null,
+          author: r.querySelector(".p-author").value.trim() || null,
+          retrieved_at: r.dataset.retrievedAt || null,
           body: r.querySelector(".p-body").value,
         }));
         return {
@@ -961,6 +980,35 @@
       startJobPolling(data.workspace.workspace_id, data.job_id);
     }
 
+    async function fetchUrlDraftIntoEditor() {
+      if (!currentWsId) return;
+      const errEl = document.getElementById("ingest-err");
+      const urlVal = document.getElementById("fetch-url-input").value.trim();
+      errEl.textContent = "";
+      if (!urlVal) {
+        errEl.textContent = "Enter an http/https URL to fetch.";
+        return;
+      }
+      const res = await fetch(wsPath("/ingest/fetch"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: urlVal }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        errEl.textContent = typeof data.detail === "string" ? data.detail : "URL fetch failed.";
+        return;
+      }
+      const list = document.getElementById("paste-items-list");
+      const firstEmpty = list.children.length === 1 && !list.querySelector(".p-body").value.trim();
+      if (firstEmpty) list.replaceChildren();
+      addPasteRow(data);
+      setIngestMode("paste");
+      if (!data.published_at) {
+        errEl.textContent = "Fetched draft has no detected publish date — please fill in Published date (ISO) before previewing.";
+      }
+    }
+
     document.getElementById("open-ingest-btn").addEventListener("click", () => openIngestModal("paste"));
     document.getElementById("docs-add-btn").addEventListener("click", () => openIngestModal("paste"));
     document.getElementById("cta-paste-btn").addEventListener("click", () => openIngestModal("paste"));
@@ -969,6 +1017,8 @@
     document.getElementById("cta-sample-btn").addEventListener("click", loadSampleCase);
     document.getElementById("mode-paste-btn").addEventListener("click", () => setIngestMode("paste"));
     document.getElementById("mode-upload-btn").addEventListener("click", () => setIngestMode("upload"));
+    document.getElementById("mode-fetch-btn").addEventListener("click", () => setIngestMode("fetch"));
+    document.getElementById("fetch-url-btn").addEventListener("click", fetchUrlDraftIntoEditor);
     document.getElementById("add-paste-row-btn").addEventListener("click", () => { addPasteRow(); invalidatePreview(); });
     document.getElementById("ingest-close-btn").addEventListener("click", () => document.getElementById("ingest-modal").classList.add("hidden"));
     document.getElementById("ingest-preview-btn").addEventListener("click", runPreview);
