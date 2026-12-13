@@ -40,3 +40,8 @@ Recorded whenever an implementation detail has multiple valid approaches.
 - **Decision:** Gate all ingest/job-mutating routes behind `CASEGRAPH_INGEST_ENABLED` (default `false` -> HTTP `403`).
 - **Alternatives:** Defaulting `true`.
 - **Why:** Prevents accidental or unauthorized credit burn on public deployments; local development sets `CASEGRAPH_INGEST_ENABLED=true`.
+
+## P2-D4: Monotonic Batch `known_at` and HTTP Error Codes for Ingest
+- **Decision:** Stamp each job batch with an ISO-8601 UTC `known_at` guaranteed strictly greater than `MAX(known_at)` of previously committed runs (`+1s` floor), and map payload caps (`>50` articles, `>200 KB` body, `>5 MB` upload) to `413`, article schema/ISO-date errors to `422`, reached `spend_cap_usd` to `402`, queued-job limit (`5`) / archived workspace to `409`, and disabled ingest to `403`.
+- **Alternatives:** Raw wall-clock `now()` at `timespec="seconds"` or returning generic `400` for all errors.
+- **Why:** Rapid successive batches within the same second would otherwise merge into one snapshot; distinct semantic HTTP status codes let the UI surface targeted actionable errors.
