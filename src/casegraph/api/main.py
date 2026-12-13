@@ -1,16 +1,18 @@
-"""CaseGraph FastAPI application serving the FICTIONAL incident workspace and static UI (Step C)."""
+"""CaseGraph FastAPI application with multi-workspace routing and legacy aliases (Phase 1)."""
 
 from __future__ import annotations
 
 import json
 import os
+import tempfile
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 from dotenv import dotenv_values
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -35,6 +37,14 @@ from casegraph.reasoning.snapshot import (
 )
 from casegraph.storage.cache import DiskCache
 from casegraph.storage.sqlite import EvidenceStore
+from casegraph.workspaces.manager import (
+    InvalidWorkspaceInputError,
+    WorkspaceArchivedError,
+    WorkspaceConflictError,
+    WorkspaceHandle,
+    WorkspaceManager,
+    WorkspaceNotFoundError,
+)
 
 STATIC_DIR = Path(__file__).resolve().parents[3] / "app" / "static"
 DEFAULT_MANIFEST = Path(os.environ.get("CASEGRAPH_MANIFEST", "data/incident/manifest.json"))
@@ -53,7 +63,23 @@ class ReviewRequest(BaseModel):
     note: str | None = None
 
 
+class CreateWorkspaceRequest(BaseModel):
+    name: str
+    slug: str | None = None
+    description: str = ""
+    profile: str = "incident"
+    spend_cap_usd: float | None = None
+
+
+class UpdateWorkspaceRequest(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    spend_cap_usd: float | None = None
+
+
 class WorkspaceState:
+    """Single-workspace state holder kept for backward compatibility with tests."""
+
     def __init__(
         self,
         *,
@@ -89,6 +115,28 @@ class _DemoSeedFallbackLLM:
         return _adjudication_fallback(user)
 
 
+def _select_demo_llm() -> Any:
+    env_file_vals = dotenv_values(".env") if Path(".env").exists() else {}
+    has_openai = bool(os.environ.get("OPENAI_API_KEY", "").strip())
+    has_openrouter = bool(os.environ.get("OPENROUTER_API_KEY", "").strip())
+    has_key = has_openai or has_openrouter
+    allow_demo_stub = os.environ.get("CASEGRAPH_DEMO_MODE", "").lower() == "stub"
+
+    prefer_openrouter = has_openrouter and (
+        bool((env_file_vals.get("OPENROUTER_API_KEY") or "").strip())
+        and not bool((env_file_vals.get("OPENAI_API_KEY") or "").strip())
+        or not has_openai
+    )
+    default_model = "openrouter/openai/gpt-4o-mini" if prefer_openrouter else "gpt-4o-mini"
+    chosen_model = os.environ.get("CASEGRAPH_MODEL", default_model)
+
+    if has_key and not allow_demo_stub:
+        return LitellmJSONClient(model=chosen_model), chosen_model, True
+    if allow_demo_stub:
+        return _DemoSeedFallbackLLM(), chosen_model, False
+    return None, chosen_model, False
+
+
 async def bootstrap_workspace(
     *,
     workspace_dir: Path = DEFAULT_WORKSPACE,
@@ -99,6 +147,7 @@ async def bootstrap_workspace(
     llm_override: Any = None,
     seed_extractions_override: dict[str, dict[str, Any]] | None = None,
 ) -> WorkspaceState:
+    """Legacy single-workspace bootstrap kept for direct callers/benchmarks."""
     load_env()
     workspace_dir.mkdir(parents=True, exist_ok=True)
     db_path = workspace_dir / "workspace.sqlite"
@@ -124,30 +173,13 @@ async def bootstrap_workspace(
     if seed_data is None and seed_path.exists():
         seed_data = json.loads(seed_path.read_text(encoding="utf-8"))
 
-    env_file_vals = dotenv_values(".env") if Path(".env").exists() else {}
-    has_openai = bool(os.environ.get("OPENAI_API_KEY", "").strip())
-    has_openrouter = bool(os.environ.get("OPENROUTER_API_KEY", "").strip())
-    has_key = has_openai or has_openrouter
-    allow_demo_stub = os.environ.get("CASEGRAPH_DEMO_MODE", "").lower() == "stub"
-
-    # Prefer OpenRouter if OPENROUTER_API_KEY is configured in .env without OPENAI_API_KEY
-    # (prevents a stale OPENAI_API_KEY in the shell from hijacking model routing).
-    prefer_openrouter = has_openrouter and (
-        bool((env_file_vals.get("OPENROUTER_API_KEY") or "").strip())
-        and not bool((env_file_vals.get("OPENAI_API_KEY") or "").strip())
-        or not has_openai
-    )
-    default_model = "openrouter/openai/gpt-4o-mini" if prefer_openrouter else "gpt-4o-mini"
-    chosen_model = os.environ.get("CASEGRAPH_MODEL", default_model)
-
-    llm_client = llm_override
-    if llm_client is None and has_key and not allow_demo_stub:
-        llm_client = LitellmJSONClient(model=chosen_model)
-    elif llm_client is None and (allow_demo_stub or seed_data is not None):
+    auto_llm, chosen_model, has_live_key = _select_demo_llm()
+    llm_client = llm_override or auto_llm
+    if llm_client is None and seed_data is not None:
         llm_client = _DemoSeedFallbackLLM()
 
     if manifest_path.exists():
-        if seed_data is None and llm_override is None and (not has_key or allow_demo_stub):
+        if seed_data is None and llm_override is None and not has_live_key:
             seed_data = fictional_seed_extractions()
         await ingest_incident_manifest(
             store=store,
@@ -162,7 +194,7 @@ async def bootstrap_workspace(
     cache = DiskCache(cache_dir)
     if answerer_override is not None:
         answerer = answerer_override
-    elif has_key and not allow_demo_stub:
+    elif has_live_key:
         answerer = Answerer(cache, model=chosen_model, mode="llm")
     else:
         answerer = Answerer(cache, mode="stub")
@@ -177,25 +209,219 @@ async def bootstrap_workspace(
     )
 
 
-def create_app(state: WorkspaceState | None = None) -> FastAPI:
+async def bootstrap_manager(
+    *,
+    registry_path: str | Path | None = None,
+    workspaces_root: str | Path | None = None,
+    manifest_path: Path = DEFAULT_MANIFEST,
+    seed_path: Path = DEFAULT_SEED_FILE,
+) -> WorkspaceManager:
+    """Create the WorkspaceManager and migrate/seed the default workspace on empty registry."""
+    load_env()
+    reg_path = Path(registry_path or os.environ.get("CASEGRAPH_REGISTRY_PATH", "data/workspaces/registry.sqlite"))
+    ws_root = Path(workspaces_root or os.environ.get("CASEGRAPH_WORKSPACES_DIR", "data/workspaces"))
+    manager = WorkspaceManager(registry_path=reg_path, workspaces_root=ws_root)
+
+    if manager.is_registry_empty():
+        legacy_env = os.environ.get("CASEGRAPH_WORKSPACE_DIR")
+        manifest_meta = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.exists() else {}
+        notice = str(manifest_meta.get("label") or "FICTIONAL INCIDENT WORKSPACE — SYNTHETIC DATA ONLY")
+        fictional = bool(manifest_meta.get("fictional", True))
+
+        if legacy_env:
+            meta = manager.register_existing_workspace(
+                existing_dir=legacy_env,
+                name="Port Meridian (fictional demo)",
+                slug="port-meridian-fictional",
+                description="Fictional Port Meridian crane collapse fixture",
+                fictional=fictional,
+                notice=notice,
+                is_default=True,
+            )
+        else:
+            meta = manager.create_workspace(
+                name="Port Meridian (fictional demo)",
+                slug="port-meridian-fictional",
+                description="Fictional Port Meridian crane collapse fixture",
+                fictional=fictional,
+                notice=notice,
+                is_default=True,
+            )
+
+        # Only seed if the workspace has no committed ingestion runs yet (preserves legacy data).
+        if manifest_path.exists():
+            async with manager.lease(meta.workspace_id) as handle:
+                committed = handle.store.execute(
+                    "SELECT COUNT(*) FROM ingestion_runs WHERE status = 'committed'"
+                ).fetchone()[0]
+                if int(committed) == 0:
+                    seed_data = (
+                        json.loads(seed_path.read_text(encoding="utf-8"))
+                        if seed_path.exists()
+                        else None
+                    )
+                    llm_client, _model, has_live_key = _select_demo_llm()
+                    if seed_data is None and not has_live_key:
+                        seed_data = fictional_seed_extractions()
+                    if llm_client is None and seed_data is not None:
+                        llm_client = _DemoSeedFallbackLLM()
+                    async with handle.graph_lock:
+                        await ingest_incident_manifest(
+                            store=handle.store,
+                            gateway=handle.gateway,
+                            manifest_path=manifest_path,
+                            llm=llm_client,
+                            seed_extractions=seed_data,
+                        )
+                    if llm_client is not None:
+                        detect_and_store_discrepancies(handle.store, llm=llm_client)
+
+    return manager
+
+
+def _map_ws_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, WorkspaceNotFoundError):
+        return HTTPException(status_code=404, detail=str(exc))
+    if isinstance(exc, WorkspaceArchivedError):
+        return HTTPException(status_code=409, detail=str(exc))
+    if isinstance(exc, WorkspaceConflictError):
+        return HTTPException(status_code=409, detail=str(exc))
+    if isinstance(exc, InvalidWorkspaceInputError):
+        return HTTPException(status_code=422, detail=str(exc))
+    return HTTPException(status_code=400, detail=str(exc))
+
+
+def _claim_review_map(store: EvidenceStore) -> dict[str, str]:
+    rows = store.execute(
+        """
+        SELECT d.claim_key_a, d.claim_key_b, COALESCE(r.status, 'unreviewed') AS status
+        FROM discrepancies d
+        LEFT JOIN reviews r ON r.discrepancy_id = d.discrepancy_id
+        """
+    ).fetchall()
+    by_claim: dict[str, list[str]] = {}
+    for row in rows:
+        st = row["status"]
+        by_claim.setdefault(row["claim_key_a"], []).append(st)
+        by_claim.setdefault(row["claim_key_b"], []).append(st)
+    out: dict[str, str] = {}
+    for ck, statuses in by_claim.items():
+        out[ck] = "unreviewed" if "unreviewed" in statuses else statuses[0]
+    return out
+
+
+class _StaticStateManagerAdapter:
+    """Thin adapter exposing a WorkspaceState via the WorkspaceManager interface for legacy tests."""
+
+    def __init__(self, state: WorkspaceState, tmp_dir: Path) -> None:
+        self._state = state
+        self._tmp_dir = tmp_dir
+        self._ws_id = uuid.uuid4().hex
+        self._inner = WorkspaceManager(
+            registry_path=tmp_dir / "reg.sqlite",
+            workspaces_root=tmp_dir / "ws",
+            answerer_factory=lambda _p: state.answerer,
+        )
+        meta = self._inner.register_existing_workspace(
+            existing_dir=tmp_dir / "legacy",
+            name="Port Meridian (fictional demo)",
+            slug="port-meridian-fictional",
+            fictional=state.fictional,
+            notice=state.notice,
+            is_default=True,
+        )
+        self._ws_id = meta.workspace_id
+        self._handle = WorkspaceHandle(
+            meta=meta,
+            store=state.store,
+            gateway=state.gateway,
+            answerer=state.answerer,
+        )
+
+    @property
+    def max_open(self) -> int:
+        return self._inner.max_open
+
+    def open_workspace_ids(self) -> list[str]:
+        return [self._ws_id] + self._inner.open_workspace_ids()
+
+    def list_workspaces(self, *, include_archived: bool = False):
+        return self._inner.list_workspaces(include_archived=include_archived)
+
+    def default_workspace_id(self) -> str:
+        return self._ws_id
+
+    def get_metadata(self, workspace_id: str):
+        return self._inner.get_metadata(workspace_id)
+
+    def create_workspace(self, **kwargs):
+        return self._inner.create_workspace(**kwargs)
+
+    def update_workspace(self, workspace_id: str, **kwargs):
+        meta = self._inner.update_workspace(workspace_id, **kwargs)
+        if workspace_id == self._ws_id:
+            self._handle.meta = meta
+        return meta
+
+    def archive_workspace(self, workspace_id: str):
+        meta = self._inner.archive_workspace(workspace_id)
+        if workspace_id == self._ws_id:
+            self._handle.meta = meta
+        return meta
+
+    async def delete_workspace(self, workspace_id: str, *, confirm: str):
+        return await self._inner.delete_workspace(workspace_id, confirm=confirm)
+
+    @asynccontextmanager
+    async def lease(self, workspace_id: str):
+        if workspace_id == self._ws_id:
+            self._handle.meta = self._inner.get_metadata(workspace_id)
+            yield self._handle
+            return
+        async with self._inner.lease(workspace_id) as handle:
+            yield handle
+
+    async def export_zip(self, workspace_id: str):
+        return await self._inner.export_zip(workspace_id)
+
+    async def close_all(self) -> None:
+        # Do not close caller-owned state.store / state.gateway.
+        await self._inner.close_all()
+
+
+def create_app(
+    state: WorkspaceState | None = None,
+    manager: WorkspaceManager | None = None,
+) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        if state is not None:
-            app.state.cg = state
+        if manager is not None:
+            app.state.ws_manager = manager
             yield
             return
-        ws = await bootstrap_workspace()
-        app.state.cg = ws
+        if state is not None:
+            with tempfile.TemporaryDirectory() as tmp:
+                adapter = _StaticStateManagerAdapter(state, Path(tmp))
+                app.state.ws_manager = adapter
+                try:
+                    yield
+                finally:
+                    await adapter.close_all()
+            return
+        mgr = await bootstrap_manager()
+        app.state.ws_manager = mgr
         try:
             yield
         finally:
-            await ws.gateway.__aexit__(None, None, None)
-            ws.store.close()
+            await mgr.close_all()
 
-    app = FastAPI(title="CaseGraph (FICTIONAL Demo)", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="CaseGraph Workspace API", version="0.2.0", lifespan=lifespan)
 
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    def _mgr() -> Any:
+        return app.state.ws_manager
 
     @app.get("/", response_class=HTMLResponse)
     def index() -> Any:
@@ -205,172 +431,398 @@ def create_app(state: WorkspaceState | None = None) -> FastAPI:
         return HTMLResponse("<h1>CaseGraph API</h1><p>Static UI missing.</p>")
 
     @app.get("/healthz")
-    def healthz() -> dict[str, Any]:
-        ws: WorkspaceState = app.state.cg
-        snaps = list_snapshots(ws.store)
-        discs = list_discrepancies(ws.store)
-        return {
-            "status": "ok",
-            "fictional": ws.fictional,
-            "notice": ws.notice,
-            "backend": ws.gateway.backend,
-            "answer_mode": ws.answerer.mode,
-            "answer_model": ws.answerer.model,
-            "snapshots": len(snaps),
-            "discrepancies": len(discs),
-        }
+    async def healthz() -> dict[str, Any]:
+        mgr = _mgr()
+        default_id = mgr.default_workspace_id()
+        async with mgr.lease(default_id) as ws:
+            snaps = list_snapshots(ws.store)
+            discs = list_discrepancies(ws.store)
+            all_ws = mgr.list_workspaces(include_archived=True)
+            return {
+                "status": "ok",
+                "fictional": ws.fictional,
+                "notice": ws.notice,
+                "backend": ws.gateway.backend,
+                "answer_mode": ws.answerer.mode,
+                "answer_model": ws.answerer.model,
+                "snapshots": len(snaps),
+                "discrepancies": len(discs),
+                "default_workspace_id": default_id,
+                "workspaces": len(all_ws),
+                "open_workspaces": len(mgr.open_workspace_ids()),
+                "max_open_workspaces": mgr.max_open,
+            }
+
+    # --- Workspace CRUD & Lifecycle ---
+
+    @app.get("/workspaces")
+    def api_list_workspaces(include_archived: bool = False) -> dict[str, Any]:
+        mgr = _mgr()
+        items = [m.to_dict() for m in mgr.list_workspaces(include_archived=include_archived)]
+        return {"workspaces": items, "default_workspace_id": mgr.default_workspace_id()}
+
+    @app.post("/workspaces", status_code=201)
+    def api_create_workspace(req: CreateWorkspaceRequest) -> dict[str, Any]:
+        mgr = _mgr()
+        try:
+            meta = mgr.create_workspace(
+                name=req.name,
+                slug=req.slug,
+                description=req.description,
+                profile=req.profile,
+                spend_cap_usd=req.spend_cap_usd,
+            )
+            return meta.to_dict()
+        except Exception as exc:
+            raise _map_ws_error(exc) from exc
+
+    @app.get("/workspaces/{workspace_id}")
+    def api_get_workspace(workspace_id: str) -> dict[str, Any]:
+        mgr = _mgr()
+        try:
+            return mgr.get_metadata(workspace_id).to_dict()
+        except Exception as exc:
+            raise _map_ws_error(exc) from exc
+
+    @app.patch("/workspaces/{workspace_id}")
+    def api_update_workspace(workspace_id: str, req: UpdateWorkspaceRequest) -> dict[str, Any]:
+        mgr = _mgr()
+        try:
+            meta = mgr.update_workspace(
+                workspace_id,
+                name=req.name,
+                description=req.description,
+                spend_cap_usd=req.spend_cap_usd,
+                update_spend_cap="spend_cap_usd" in req.model_fields_set,
+            )
+            return meta.to_dict()
+        except Exception as exc:
+            raise _map_ws_error(exc) from exc
+
+    @app.post("/workspaces/{workspace_id}/archive")
+    def api_archive_workspace(workspace_id: str) -> dict[str, Any]:
+        mgr = _mgr()
+        try:
+            return mgr.archive_workspace(workspace_id).to_dict()
+        except Exception as exc:
+            raise _map_ws_error(exc) from exc
+
+    @app.delete("/workspaces/{workspace_id}")
+    async def api_delete_workspace(
+        workspace_id: str,
+        confirm: str = Query(..., description="Must equal the workspace slug"),
+    ) -> dict[str, Any]:
+        mgr = _mgr()
+        try:
+            meta = await mgr.delete_workspace(workspace_id, confirm=confirm)
+            return meta.to_dict()
+        except Exception as exc:
+            raise _map_ws_error(exc) from exc
+
+    @app.get("/workspaces/{workspace_id}/export")
+    async def api_export_workspace(workspace_id: str) -> Response:
+        mgr = _mgr()
+        try:
+            filename, payload = await mgr.export_zip(workspace_id)
+        except Exception as exc:
+            raise _map_ws_error(exc) from exc
+        return Response(
+            content=payload,
+            media_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    # --- Workspace-scoped Reasoning Helpers ---
+
+    async def _do_ask(workspace_id: str, req: AskRequest) -> dict[str, Any]:
+        if not req.question.strip():
+            raise HTTPException(status_code=400, detail="question must not be empty")
+        mgr = _mgr()
+        try:
+            async with mgr.lease(workspace_id) as ws:
+                async with ws.graph_lock:
+                    result = await ask_incident(
+                        store=ws.store,
+                        gateway=ws.gateway,
+                        answerer=ws.answerer,
+                        question=req.question.strip(),
+                        known_at=req.known_at,
+                        as_of=req.as_of,
+                    )
+                result["workspace_id"] = ws.workspace_id
+                result["fictional"] = ws.fictional
+                result["notice"] = ws.notice
+                return result
+        except Exception as exc:
+            if isinstance(exc, HTTPException):
+                raise
+            raise _map_ws_error(exc) from exc
+
+    async def _do_snapshots(workspace_id: str) -> dict[str, Any]:
+        mgr = _mgr()
+        try:
+            async with mgr.lease(workspace_id) as ws:
+                items = [
+                    {
+                        "known_at": s.known_at,
+                        "profile": s.profile,
+                        "n_documents": s.n_documents,
+                        "n_claims": s.n_claims,
+                        "pub_min": s.pub_min,
+                        "pub_max": s.pub_max,
+                    }
+                    for s in list_snapshots(ws.store)
+                ]
+                return {
+                    "workspace_id": ws.workspace_id,
+                    "fictional": ws.fictional,
+                    "notice": ws.notice,
+                    "snapshots": items,
+                }
+        except Exception as exc:
+            raise _map_ws_error(exc) from exc
+
+    async def _do_snapshot_claims(
+        workspace_id: str, known_at: str, as_of: str | None = None
+    ) -> dict[str, Any]:
+        mgr = _mgr()
+        try:
+            async with mgr.lease(workspace_id) as ws:
+                claims = claims_at_snapshot(ws.store, known_at, as_of=as_of)
+                rev_map = _claim_review_map(ws.store)
+                return {
+                    "workspace_id": ws.workspace_id,
+                    "fictional": ws.fictional,
+                    "known_at": known_at,
+                    "claims": [
+                        {
+                            "claim_key": c.claim_key,
+                            "subject_id": c.subject_id,
+                            "predicate": c.predicate,
+                            "slot_type": c.slot_type,
+                            "value_raw": c.value_raw,
+                            "value_norm": c.value_norm,
+                            "attributed_to": c.attributed_to or c.publisher,
+                            "review_status": rev_map.get(c.claim_key, "unreviewed"),
+                            "quote": c.quote,
+                            "publisher": c.publisher,
+                            "published_at": c.published_at,
+                            "event_time": c.event_time,
+                            "time_precision": c.time_precision,
+                            "time_degraded": c.time_degraded,
+                        }
+                        for c in claims
+                    ],
+                }
+        except Exception as exc:
+            raise _map_ws_error(exc) from exc
+
+    async def _do_diff(workspace_id: str, since: str, until: str) -> dict[str, Any]:
+        mgr = _mgr()
+        try:
+            async with mgr.lease(workspace_id) as ws:
+                d = await diff_snapshots(ws.store, since, until)
+                rev_map = _claim_review_map(ws.store)
+                return {
+                    "workspace_id": ws.workspace_id,
+                    "fictional": ws.fictional,
+                    "since": d.since,
+                    "until": d.until,
+                    "added": [
+                        {
+                            "claim_key": c.claim_key,
+                            "subject_id": c.subject_id,
+                            "predicate": c.predicate,
+                            "value_raw": c.value_raw,
+                            "publisher": c.publisher,
+                            "attributed_to": c.attributed_to or c.publisher,
+                            "review_status": rev_map.get(c.claim_key, "unreviewed"),
+                            "quote": c.quote,
+                        }
+                        for c in d.added
+                    ],
+                    "revised": [
+                        {
+                            "old": {
+                                "claim_key": o.claim_key,
+                                "value_raw": o.value_raw,
+                                "attributed_to": o.attributed_to or o.publisher,
+                                "review_status": rev_map.get(o.claim_key, "unreviewed"),
+                                "quote": o.quote,
+                            },
+                            "new": {
+                                "claim_key": n.claim_key,
+                                "value_raw": n.value_raw,
+                                "attributed_to": n.attributed_to or n.publisher,
+                                "review_status": rev_map.get(n.claim_key, "unreviewed"),
+                                "quote": n.quote,
+                            },
+                        }
+                        for o, n in d.revised
+                    ],
+                    "retired": [
+                        {
+                            "claim_key": c.claim_key,
+                            "subject_id": c.subject_id,
+                            "predicate": c.predicate,
+                            "value_raw": c.value_raw,
+                            "attributed_to": c.attributed_to or c.publisher,
+                            "review_status": rev_map.get(c.claim_key, "unreviewed"),
+                        }
+                        for c in d.retired
+                    ],
+                    "cross_check_warnings": d.cross_check_warnings,
+                }
+        except Exception as exc:
+            raise _map_ws_error(exc) from exc
+
+    async def _do_discrepancies(workspace_id: str) -> dict[str, Any]:
+        mgr = _mgr()
+        try:
+            async with mgr.lease(workspace_id) as ws:
+                items = [
+                    {
+                        "discrepancy_id": d.discrepancy_id,
+                        "subject_id": d.subject_id,
+                        "predicate": d.predicate,
+                        "verdict": d.verdict,
+                        "explanation": d.explanation,
+                        "review_status": d.review_status,
+                        "note": d.note,
+                        "created_at": d.created_at,
+                        "claim_a": d.claim_a,
+                        "claim_b": d.claim_b,
+                    }
+                    for d in list_discrepancies(ws.store)
+                ]
+                return {
+                    "workspace_id": ws.workspace_id,
+                    "fictional": ws.fictional,
+                    "notice": ws.notice,
+                    "discrepancies": items,
+                }
+        except Exception as exc:
+            raise _map_ws_error(exc) from exc
+
+    async def _do_review(
+        workspace_id: str, discrepancy_id: str, req: ReviewRequest
+    ) -> dict[str, Any]:
+        mgr = _mgr()
+        try:
+            async with mgr.lease(workspace_id) as ws:
+                if ws.meta.status == "archived":
+                    raise WorkspaceArchivedError(f"Workspace {workspace_id} is archived and read-only.")
+                return record_review(
+                    ws.store, discrepancy_id=discrepancy_id, status=req.status, note=req.note
+                )
+        except KeyError as exc:
+            if isinstance(exc, WorkspaceNotFoundError):
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            if isinstance(exc, InvalidWorkspaceInputError):
+                raise _map_ws_error(exc) from exc
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise _map_ws_error(exc) from exc
+
+    async def _do_document(workspace_id: str, version_id: str) -> dict[str, Any]:
+        mgr = _mgr()
+        try:
+            async with mgr.lease(workspace_id) as ws:
+                row = ws.store.execute(
+                    "SELECT dv.version_id, dv.document_id, dv.body, dv.published_at, d.publisher, d.title "
+                    "FROM document_versions dv JOIN documents d ON d.document_id = dv.document_id "
+                    "WHERE dv.version_id = ?",
+                    (version_id,),
+                ).fetchone()
+                if not row:
+                    raise HTTPException(status_code=404, detail="document version not found")
+                rev_map = _claim_review_map(ws.store)
+                claims = []
+                for c in ws.store.execute(
+                    "SELECT claim_key, predicate, value_raw, attributed_to, quote, char_start, char_end "
+                    "FROM claims WHERE version_id = ? AND state = 'active'",
+                    (version_id,),
+                ).fetchall():
+                    item = dict(c)
+                    item["attributed_to"] = item.get("attributed_to") or row["publisher"]
+                    item["review_status"] = rev_map.get(item["claim_key"], "unreviewed")
+                    claims.append(item)
+                return {
+                    "workspace_id": ws.workspace_id,
+                    "fictional": ws.fictional,
+                    "document": dict(row),
+                    "claims": claims,
+                }
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise _map_ws_error(exc) from exc
+
+    # --- Prefixed Workspace Routes ---
+
+    @app.post("/workspaces/{workspace_id}/ask")
+    async def ws_ask(workspace_id: str, req: AskRequest) -> dict[str, Any]:
+        return await _do_ask(workspace_id, req)
+
+    @app.get("/workspaces/{workspace_id}/snapshots")
+    async def ws_snapshots(workspace_id: str) -> dict[str, Any]:
+        return await _do_snapshots(workspace_id)
+
+    @app.get("/workspaces/{workspace_id}/snapshots/{known_at}/claims")
+    async def ws_snapshot_claims(
+        workspace_id: str, known_at: str, as_of: str | None = None
+    ) -> dict[str, Any]:
+        return await _do_snapshot_claims(workspace_id, known_at, as_of=as_of)
+
+    @app.get("/workspaces/{workspace_id}/diff")
+    async def ws_diff(workspace_id: str, since: str, until: str) -> dict[str, Any]:
+        return await _do_diff(workspace_id, since, until)
+
+    @app.get("/workspaces/{workspace_id}/discrepancies")
+    async def ws_discrepancies(workspace_id: str) -> dict[str, Any]:
+        return await _do_discrepancies(workspace_id)
+
+    @app.post("/workspaces/{workspace_id}/discrepancies/{discrepancy_id}/reviews")
+    async def ws_review_discrepancy(
+        workspace_id: str, discrepancy_id: str, req: ReviewRequest
+    ) -> dict[str, Any]:
+        return await _do_review(workspace_id, discrepancy_id, req)
+
+    @app.get("/workspaces/{workspace_id}/documents/{version_id}")
+    async def ws_document_detail(workspace_id: str, version_id: str) -> dict[str, Any]:
+        return await _do_document(workspace_id, version_id)
+
+    # --- Legacy Unprefixed Aliases (default workspace) ---
 
     @app.post("/ask")
     async def ask(req: AskRequest) -> dict[str, Any]:
-        ws: WorkspaceState = app.state.cg
-        if not req.question.strip():
-            raise HTTPException(status_code=400, detail="question must not be empty")
-        result = await ask_incident(
-            store=ws.store,
-            gateway=ws.gateway,
-            answerer=ws.answerer,
-            question=req.question.strip(),
-            known_at=req.known_at,
-            as_of=req.as_of,
-        )
-        result["fictional"] = ws.fictional
-        result["notice"] = ws.notice
-        return result
+        return await _do_ask(_mgr().default_workspace_id(), req)
 
     @app.get("/snapshots")
-    def snapshots() -> dict[str, Any]:
-        ws: WorkspaceState = app.state.cg
-        items = [
-            {
-                "known_at": s.known_at,
-                "profile": s.profile,
-                "n_documents": s.n_documents,
-                "n_claims": s.n_claims,
-                "pub_min": s.pub_min,
-                "pub_max": s.pub_max,
-            }
-            for s in list_snapshots(ws.store)
-        ]
-        return {"fictional": ws.fictional, "notice": ws.notice, "snapshots": items}
+    async def snapshots() -> dict[str, Any]:
+        return await _do_snapshots(_mgr().default_workspace_id())
 
     @app.get("/snapshots/{known_at}/claims")
-    def snapshot_claims(known_at: str, as_of: str | None = None) -> dict[str, Any]:
-        ws: WorkspaceState = app.state.cg
-        claims = claims_at_snapshot(ws.store, known_at, as_of=as_of)
-        return {
-            "fictional": ws.fictional,
-            "known_at": known_at,
-            "claims": [
-                {
-                    "claim_key": c.claim_key,
-                    "subject_id": c.subject_id,
-                    "predicate": c.predicate,
-                    "slot_type": c.slot_type,
-                    "value_raw": c.value_raw,
-                    "value_norm": c.value_norm,
-                    "attributed_to": c.attributed_to,
-                    "quote": c.quote,
-                    "publisher": c.publisher,
-                    "published_at": c.published_at,
-                    "event_time": c.event_time,
-                    "time_precision": c.time_precision,
-                    "time_degraded": c.time_degraded,
-                }
-                for c in claims
-            ],
-        }
+    async def snapshot_claims(known_at: str, as_of: str | None = None) -> dict[str, Any]:
+        return await _do_snapshot_claims(_mgr().default_workspace_id(), known_at, as_of=as_of)
 
     @app.get("/diff")
     async def diff(since: str, until: str) -> dict[str, Any]:
-        ws: WorkspaceState = app.state.cg
-        d = await diff_snapshots(ws.store, since, until)
-        return {
-            "fictional": ws.fictional,
-            "since": d.since,
-            "until": d.until,
-            "added": [
-                {
-                    "claim_key": c.claim_key,
-                    "subject_id": c.subject_id,
-                    "predicate": c.predicate,
-                    "value_raw": c.value_raw,
-                    "publisher": c.publisher,
-                    "quote": c.quote,
-                }
-                for c in d.added
-            ],
-            "revised": [
-                {
-                    "old": {"claim_key": o.claim_key, "value_raw": o.value_raw, "quote": o.quote},
-                    "new": {"claim_key": n.claim_key, "value_raw": n.value_raw, "quote": n.quote},
-                }
-                for o, n in d.revised
-            ],
-            "retired": [
-                {
-                    "claim_key": c.claim_key,
-                    "subject_id": c.subject_id,
-                    "predicate": c.predicate,
-                    "value_raw": c.value_raw,
-                }
-                for c in d.retired
-            ],
-            "cross_check_warnings": d.cross_check_warnings,
-        }
+        return await _do_diff(_mgr().default_workspace_id(), since, until)
 
     @app.get("/discrepancies")
-    def discrepancies() -> dict[str, Any]:
-        ws: WorkspaceState = app.state.cg
-        items = [
-            {
-                "discrepancy_id": d.discrepancy_id,
-                "subject_id": d.subject_id,
-                "predicate": d.predicate,
-                "verdict": d.verdict,
-                "explanation": d.explanation,
-                "review_status": d.review_status,
-                "note": d.note,
-                "created_at": d.created_at,
-                "claim_a": d.claim_a,
-                "claim_b": d.claim_b,
-            }
-            for d in list_discrepancies(ws.store)
-        ]
-        return {"fictional": ws.fictional, "notice": ws.notice, "discrepancies": items}
+    async def discrepancies() -> dict[str, Any]:
+        return await _do_discrepancies(_mgr().default_workspace_id())
 
     @app.post("/discrepancies/{discrepancy_id}/reviews")
-    def review_discrepancy(discrepancy_id: str, req: ReviewRequest) -> dict[str, Any]:
-        ws: WorkspaceState = app.state.cg
-        try:
-            return record_review(
-                ws.store, discrepancy_id=discrepancy_id, status=req.status, note=req.note
-            )
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    async def review_discrepancy(discrepancy_id: str, req: ReviewRequest) -> dict[str, Any]:
+        return await _do_review(_mgr().default_workspace_id(), discrepancy_id, req)
 
     @app.get("/documents/{version_id}")
-    def document_detail(version_id: str) -> dict[str, Any]:
-        ws: WorkspaceState = app.state.cg
-        row = ws.store.execute(
-            "SELECT dv.version_id, dv.document_id, dv.body, dv.published_at, d.publisher, d.title "
-            "FROM document_versions dv JOIN documents d ON d.document_id = dv.document_id "
-            "WHERE dv.version_id = ?",
-            (version_id,),
-        ).fetchone()
-        if not row:
-            raise HTTPException(status_code=404, detail="document version not found")
-        claims = ws.store.execute(
-            "SELECT claim_key, predicate, value_raw, quote, char_start, char_end "
-            "FROM claims WHERE version_id = ? AND state = 'active'",
-            (version_id,),
-        ).fetchall()
-        return {
-            "fictional": ws.fictional,
-            "document": dict(row),
-            "claims": [dict(c) for c in claims],
-        }
+    async def document_detail(version_id: str) -> dict[str, Any]:
+        return await _do_document(_mgr().default_workspace_id(), version_id)
 
     return app
 

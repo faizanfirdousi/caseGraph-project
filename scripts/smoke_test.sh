@@ -10,6 +10,8 @@ trap 'kill "${PID:-0}" 2>/dev/null || true; rm -rf "$WORK_DIR"' EXIT
 
 export CASEGRAPH_BACKEND=kuzu
 export CASEGRAPH_WORKSPACE_DIR="$WORK_DIR"
+export CASEGRAPH_REGISTRY_PATH="${CASEGRAPH_REGISTRY_PATH:-$WORK_DIR/registry.sqlite}"
+export CASEGRAPH_WORKSPACES_DIR="${CASEGRAPH_WORKSPACES_DIR:-$WORK_DIR/workspaces}"
 export CASEGRAPH_DEMO_MODE="${CASEGRAPH_DEMO_MODE:-stub}"
 
 .venv/bin/uvicorn casegraph.api.main:app --host 127.0.0.1 --port "$PORT" >"$WORK_DIR/uvicorn.log" 2>&1 &
