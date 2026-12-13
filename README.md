@@ -39,22 +39,23 @@ HydraDB token default: `local-development-token-32-bytes` (or set `HYDRADB_TOKEN
 
 ```
 src/casegraph/   ingestion | graph | retrieval | reasoning | evaluation | storage | workspaces | api
-app/static/      Prebuilt static workspace UI (Ask & Verify, Snapshots & Diff, Discrepancies)
+app/static/      Prebuilt static workspace UI (Ask & Verify, Documents, Snapshots & Diff, Discrepancies)
 eval/data/       splits.json
 benchmark/       PROTOCOL.md, LEDGER.md, configs/eval.yaml, scripts/run.sh
 docs/            gate0.md, DEPLOY.md, PRODUCT_PLAN.md, DECISIONS.md
 ```
 
-## Product Workspaces (Phase 1)
+## Product Workspaces & Live Ingestion (Phase 1 & Phase 2 Part A)
 
-Run the multi-workspace server locally:
+Run the multi-workspace server locally (set `CASEGRAPH_INGEST_ENABLED=true` for local ingestion/job testing; it defaults to `false` for public safety):
 ```bash
-CASEGRAPH_BACKEND=kuzu .venv/bin/uvicorn casegraph.api.main:app --host 127.0.0.1 --port 8000
+CASEGRAPH_BACKEND=kuzu CASEGRAPH_INGEST_ENABLED=true .venv/bin/uvicorn casegraph.api.main:app --host 127.0.0.1 --port 8000
 # Open http://127.0.0.1:8000/
 ```
 * Registry lives in `data/workspaces/registry.sqlite`; each new workspace uses `data/workspaces/<workspace_id>/{evidence.sqlite, graph.kuzu, uploads/, exports/}`.
 * Embedded Kuzu allows one writer per workspace; `WorkspaceManager` maintains a per-handle lock and an LRU cache (`CASEGRAPH_MAX_OPEN_WORKSPACES`, default `3`).
 * Legacy `CASEGRAPH_WORKSPACE_DIR` is registered in-place on an empty registry as `"Port Meridian (fictional demo)"`.
+* Background ingestion runs via `JobWorker` (`CASEGRAPH_EXTRACT_CONCURRENCY`, default `6`) with preview/cost estimates (`POST /workspaces/{id}/ingest/preview`), non-blocking job queueing (`POST /workspaces/{id}/ingest` -> `202`), cancellation, retry of failed items, crash recovery, and `"Load sample case"` (`POST /workspaces/sample`).
 
 ## Spec
 

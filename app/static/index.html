@@ -80,7 +80,18 @@
     .modal h2 { margin: 0 0 12px; font-size: 1.15rem; }
     .field { margin-bottom: 12px; }
     .field label { display: block; font-size: 0.85rem; color: var(--muted); margin-bottom: 4px; }
-    .field input { width: 100%; }
+    .field input, .field textarea { width: 100%; }
+    .modal.wide { max-width: 740px; max-height: 90vh; overflow-y: auto; }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+    th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { color: var(--muted); font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.03em; }
+    .progress-track { width: 100%; height: 10px; background: #0e141d; border-radius: 999px; overflow: hidden; border: 1px solid var(--border); margin: 8px 0; }
+    .progress-fill { height: 100%; background: var(--accent); transition: width 0.25s ease; }
+    .paste-item { border: 1px solid var(--border); border-radius: 6px; padding: 12px; margin-bottom: 10px; background: #121822; }
+    .badge.ok { background: rgba(46, 204, 113, 0.2); color: var(--ok); }
+    .badge.dup { background: rgba(147, 161, 181, 0.2); color: var(--muted); }
+    .badge.err { background: rgba(231, 76, 60, 0.2); color: var(--bad); }
   </style>
 </head>
 <body>
@@ -95,13 +106,33 @@
         <label class="meta" for="ws-select">Case:</label>
         <select id="ws-select" aria-label="Workspace selector"></select>
         <button id="new-ws-btn">+ New case</button>
+        <button class="secondary" id="open-ingest-btn">+ Add articles</button>
+        <button class="secondary" id="load-sample-btn">Load sample case</button>
         <button class="secondary" id="export-ws-btn">Export ZIP</button>
         <button class="danger" id="archive-ws-btn">Archive</button>
       </div>
     </header>
 
+    <div id="ingest-disabled-note" class="card hidden" style="border-color:var(--warn);">
+      <span class="badge partially_supported">Ingest Disabled</span>
+      <span class="meta" style="margin-left:8px;">Set <code>CASEGRAPH_INGEST_ENABLED=true</code> when starting the server to add articles or load a sample case.</span>
+    </div>
+
+    <div id="active-job-panel" class="card hidden"></div>
+
+    <div id="empty-case-cta" class="card hidden" style="text-align:center; padding:26px 18px;">
+      <h2 style="margin-top:0;">Add your first articles</h2>
+      <p class="meta" style="max-width:560px; margin:0 auto 16px;">This case workspace does not have any ingested articles yet. Choose how you want to add evidence:</p>
+      <div class="row" style="justify-content:center;">
+        <button id="cta-paste-btn">Paste articles</button>
+        <button class="secondary" id="cta-upload-btn">Upload files (.txt/.md/.json/.html)</button>
+        <button class="secondary" id="cta-sample-btn">Load sample case</button>
+      </div>
+    </div>
+
     <div class="tabs">
       <button class="tab active" data-tab="ask">Ask &amp; Verify</button>
+      <button class="tab" data-tab="documents">Documents</button>
       <button class="tab" data-tab="snapshots">Snapshots &amp; Diff</button>
       <button class="tab" data-tab="discrepancies">Discrepancies</button>
     </div>
@@ -109,19 +140,32 @@
     <section id="tab-ask">
       <div class="card">
         <div class="row">
-          <input id="q-input" type="text" value="How many shipping containers were damaged at Port Meridian?" placeholder="Ask a question..." />
+          <input id="q-input" type="text" value="" placeholder="Ask a verified question about this case..." />
           <select id="snap-select"><option value="">Latest snapshot</option></select>
           <input id="asof-input" type="text" placeholder="as_of (optional ISO date)" style="max-width:190px; flex:0 1 190px;" />
           <button id="ask-btn">Ask</button>
         </div>
-        <div class="row" style="margin-top:8px;">
-          <span class="meta">Examples:</span>
+        <div id="fictional-examples" class="row hidden" style="margin-top:8px;">
+          <span class="meta">Sample questions:</span>
           <button class="secondary ex-q" data-q="How many shipping containers were damaged at Port Meridian?">Damaged containers</button>
           <button class="secondary ex-q" data-q="What did Harbour Police and the eyewitness report about Berth 7?">Police vs eyewitness</button>
           <button class="secondary ex-q" data-q="What was the crane operator union pension contribution rate in 2019?">Unanswerable test</button>
         </div>
       </div>
       <div id="ask-result"></div>
+    </section>
+
+    <section id="tab-documents" class="hidden">
+      <div class="card">
+        <div class="row" style="justify-content:space-between; margin-bottom:10px;">
+          <div>
+            <strong>Case Documents</strong>
+            <span class="meta" id="docs-count-meta" style="margin-left:8px;"></span>
+          </div>
+          <button class="secondary" id="docs-add-btn">+ Add articles</button>
+        </div>
+        <div id="docs-table-wrap" class="table-wrap"></div>
+      </div>
     </section>
 
     <section id="tab-snapshots" class="hidden">
@@ -159,9 +203,61 @@
     </div>
   </div>
 
+  <div id="ingest-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="ingest-modal-title">
+    <div class="modal wide">
+      <div class="row" style="justify-content:space-between; margin-bottom:10px;">
+        <h2 id="ingest-modal-title" style="margin:0;">Add Articles to Case</h2>
+        <button class="secondary" id="ingest-close-btn">Close</button>
+      </div>
+      <div class="tabs" style="margin-bottom:12px;">
+        <button class="tab active" id="mode-paste-btn">Paste</button>
+        <button class="tab" id="mode-upload-btn">Upload files</button>
+      </div>
+
+      <div id="ingest-paste-pane">
+        <div id="paste-items-list"></div>
+        <button class="secondary" id="add-paste-row-btn">+ Add another article</button>
+      </div>
+
+      <div id="ingest-upload-pane" class="hidden">
+        <div class="field">
+          <label for="upload-files-input">Select files (.txt, .md, .json, .html; max 5 MB total)</label>
+          <input id="upload-files-input" type="file" multiple accept=".txt,.md,.json,.html,.htm" />
+        </div>
+        <div class="side">
+          <div class="field">
+            <label for="upload-publisher">Default publisher (required for .txt/.md/.html)</label>
+            <input id="upload-publisher" type="text" placeholder="e.g. Harbor Dispatch" />
+          </div>
+          <div class="field">
+            <label for="upload-published-at">Default published date (ISO, required for .txt/.md/.html)</label>
+            <input id="upload-published-at" type="text" placeholder="YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ" />
+          </div>
+        </div>
+        <div class="field">
+          <label for="upload-author">Default author (optional)</label>
+          <input id="upload-author" type="text" placeholder="Optional reporter/author" />
+        </div>
+      </div>
+
+      <div id="ingest-preview-box" class="hidden" style="margin-top:14px;"></div>
+      <div id="ingest-err" class="meta" style="color:var(--bad); margin-top:10px;"></div>
+
+      <div class="row" style="justify-content:flex-end; margin-top:14px;">
+        <button class="secondary" id="ingest-preview-btn">Preview &amp; Estimate</button>
+        <button id="ingest-confirm-btn" disabled>Confirm &amp; Ingest</button>
+      </div>
+    </div>
+  </div>
+
   <script>
     let currentWsId = null;
     let workspacesList = [];
+    let ingestIsEnabled = false;
+    let ingestMode = "paste";
+    let lastPreviewPayload = null;
+    let jobPollTimer = null;
+    let activeJobId = null;
 
     function esc(s) {
       return String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
@@ -182,16 +278,20 @@
       return `/workspaces/${encodeURIComponent(currentWsId)}${suffix}`;
     }
 
-    document.querySelectorAll(".tab").forEach(btn => {
-      btn.addEventListener("click", () => {
-        document.querySelectorAll(".tab").forEach(b => b.classList.remove("active"));
-        btn.classList.add("active");
-        ["ask", "snapshots", "discrepancies"].forEach(t => {
-          document.getElementById("tab-" + t).classList.toggle("hidden", btn.dataset.tab !== t);
-        });
-        if (btn.dataset.tab === "snapshots") runDiff();
-        if (btn.dataset.tab === "discrepancies") loadDiscrepancies();
+    function switchTab(tabName) {
+      document.querySelectorAll(".tabs .tab[data-tab]").forEach(b => {
+        b.classList.toggle("active", b.dataset.tab === tabName);
       });
+      ["ask", "documents", "snapshots", "discrepancies"].forEach(t => {
+        document.getElementById("tab-" + t).classList.toggle("hidden", t !== tabName);
+      });
+      if (tabName === "documents") loadDocuments();
+      if (tabName === "snapshots") runDiff();
+      if (tabName === "discrepancies") loadDiscrepancies();
+    }
+
+    document.querySelectorAll(".tabs .tab[data-tab]").forEach(btn => {
+      btn.addEventListener("click", () => switchTab(btn.dataset.tab));
     });
 
     document.querySelectorAll(".ex-q").forEach(btn => {
@@ -224,19 +324,43 @@
       const banner = document.getElementById("notice-banner");
       banner.textContent = ws.notice || "CASE WORKSPACE — ATTRIBUTE, NEVER ASSERT";
       banner.classList.toggle("real", !ws.fictional);
+
+      const exRow = document.getElementById("fictional-examples");
+      exRow.classList.toggle("hidden", !ws.fictional);
+      const qIn = document.getElementById("q-input");
+      if (ws.fictional) {
+        if (!qIn.value.trim()) qIn.value = "How many shipping containers were damaged at Port Meridian?";
+      } else if (qIn.value === "How many shipping containers were damaged at Port Meridian?") {
+        qIn.value = "";
+      }
     }
 
     async function loadWorkspaceScope() {
       if (!currentWsId) return;
       const h = await (await fetch("/healthz")).json();
+      ingestIsEnabled = Boolean(h.ingest_enabled);
+      document.getElementById("ingest-disabled-note").classList.toggle("hidden", ingestIsEnabled);
+      ["open-ingest-btn", "load-sample-btn", "docs-add-btn", "cta-paste-btn", "cta-upload-btn", "cta-sample-btn"].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.disabled = !ingestIsEnabled;
+      });
+
       const activeWs = workspacesList.find(w => w.workspace_id === currentWsId);
-      const snapRes = await (await fetch(wsPath("/snapshots"))).json();
+      const [snapRes, discRes, docsRes, jobsRes] = await Promise.all([
+        fetch(wsPath("/snapshots")).then(r => r.json()),
+        fetch(wsPath("/discrepancies")).then(r => r.json()),
+        fetch(wsPath("/documents")).then(r => r.json()),
+        fetch(wsPath("/jobs")).then(r => r.json()),
+      ]);
       const snaps = snapRes.snapshots || [];
-      const discRes = await (await fetch(wsPath("/discrepancies"))).json();
       const nDisc = (discRes.discrepancies || []).length;
+      const docs = docsRes.documents || [];
+      const jobs = jobsRes.jobs || [];
 
       document.getElementById("health-meta").textContent =
-        `case=${activeWs ? activeWs.slug : currentWsId.slice(0, 8)} · backend=${h.backend} · answer_mode=${h.answer_mode} · snapshots=${snaps.length} · discrepancies=${nDisc}`;
+        `case=${activeWs ? activeWs.slug : currentWsId.slice(0, 8)} · backend=${h.backend} · answer_mode=${h.answer_mode} · docs=${docs.length} · snapshots=${snaps.length} · discrepancies=${nDisc}`;
+
+      document.getElementById("empty-case-cta").classList.toggle("hidden", docs.length > 0);
 
       const snapSel = document.getElementById("snap-select");
       const sinceSel = document.getElementById("diff-since");
@@ -254,8 +378,71 @@
       });
 
       document.getElementById("ask-result").innerHTML = "";
+      renderDocuments(docs);
       await runDiff();
       await loadDiscrepancies();
+
+      const activeJob = jobs.find(j => j.status === "queued" || j.status === "running") || jobs[0];
+      if (activeJob && (activeJob.status === "queued" || activeJob.status === "running" || activeJob.job_id === activeJobId || activeJob.status === "failed")) {
+        await pollJobOnce(currentWsId, activeJob.job_id);
+      } else {
+        document.getElementById("active-job-panel").classList.add("hidden");
+      }
+    }
+
+    function renderDocuments(docs) {
+      document.getElementById("docs-count-meta").textContent = `${docs.length} version(s)`;
+      const wrap = document.getElementById("docs-table-wrap");
+      if (!docs.length) {
+        wrap.innerHTML = `<div class="meta">No documents in this workspace yet.</div>`;
+        return;
+      }
+      wrap.innerHTML = `
+        <table>
+          <thead>
+            <tr>
+              <th>Title</th>
+              <th>Publisher</th>
+              <th>Published</th>
+              <th>Batch (known_at)</th>
+              <th>Dedup</th>
+              <th>Claims</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${docs.map(d => {
+              const roleBadge = d.dedup_role === "origin"
+                ? `<span class="badge ok">origin</span>`
+                : d.dedup_role === "derived"
+                  ? `<span class="badge dup">derived</span>`
+                  : `<span class="badge">unclustered</span>`;
+              const clusterLabel = d.cluster_id ? ` <span class="meta">${esc(String(d.cluster_id).slice(0, 8))}</span>` : "";
+              const stClass = d.status === "committed" ? "supported" : d.status === "failed" ? "insufficient" : "partially_supported";
+              return `
+                <tr>
+                  <td>
+                    <div><strong>${esc(d.title)}</strong></div>
+                    <div class="meta">${esc(d.canonical_url || d.version_id.slice(0, 12))}</div>
+                  </td>
+                  <td>${esc(d.publisher)}</td>
+                  <td class="meta">${esc(d.published_at || "—")}</td>
+                  <td class="meta">${esc(d.known_at || "—")}</td>
+                  <td>${roleBadge}${clusterLabel}</td>
+                  <td>${esc(d.claim_count)}</td>
+                  <td><span class="badge ${stClass}">${esc(d.status)}</span></td>
+                </tr>
+              `;
+            }).join("")}
+          </tbody>
+        </table>
+      `;
+    }
+
+    async function loadDocuments() {
+      if (!currentWsId) return;
+      const data = await (await fetch(wsPath("/documents"))).json();
+      renderDocuments(data.documents || []);
     }
 
     async function runAsk() {
@@ -383,6 +570,11 @@
     }
 
     document.getElementById("ws-select").addEventListener("change", async (e) => {
+      if (jobPollTimer) {
+        clearTimeout(jobPollTimer);
+        jobPollTimer = null;
+      }
+      activeJobId = null;
       currentWsId = e.target.value;
       setWsHash(currentWsId);
       const activeWs = workspacesList.find(w => w.workspace_id === currentWsId);
@@ -437,6 +629,286 @@
       }
       modal.classList.add("hidden");
       await refreshWorkspaces(body.workspace_id);
+    });
+
+    // --- Add Articles Modal, Preview/Estimate, & Job Polling (Phase 2A) ---
+
+    function invalidatePreview() {
+      lastPreviewPayload = null;
+      document.getElementById("ingest-confirm-btn").disabled = true;
+      document.getElementById("ingest-preview-box").classList.add("hidden");
+      document.getElementById("ingest-err").textContent = "";
+    }
+
+    function addPasteRow(prefill) {
+      const list = document.getElementById("paste-items-list");
+      const div = document.createElement("div");
+      div.className = "paste-item";
+      const idx = list.children.length + 1;
+      div.innerHTML = `
+        <div class="row" style="justify-content:space-between; margin-bottom:8px;">
+          <strong>Article #${idx}</strong>
+          <button type="button" class="secondary rm-paste-btn">Remove</button>
+        </div>
+        <div class="side">
+          <div class="field"><label>Title *</label><input class="p-title" type="text" placeholder="Article headline" value="${esc(prefill?.title || "")}" /></div>
+          <div class="field"><label>Publisher *</label><input class="p-publisher" type="text" placeholder="News outlet / bulletin" value="${esc(prefill?.publisher || "")}" /></div>
+        </div>
+        <div class="side">
+          <div class="field"><label>Published date (ISO) *</label><input class="p-published" type="text" placeholder="2026-04-02 or 2026-04-02T14:30:00Z" value="${esc(prefill?.published_at || "")}" /></div>
+          <div class="field"><label>Canonical URL (optional)</label><input class="p-url" type="text" placeholder="https://example.org/story" value="${esc(prefill?.canonical_url || "")}" /></div>
+        </div>
+        <div class="field"><label>Body text *</label><textarea class="p-body" rows="4" placeholder="Paste full article text...">${esc(prefill?.body || "")}</textarea></div>
+      `;
+      div.querySelector(".rm-paste-btn").addEventListener("click", () => {
+        if (list.children.length > 1) {
+          div.remove();
+          invalidatePreview();
+        }
+      });
+      div.querySelectorAll("input, textarea").forEach(el => el.addEventListener("input", invalidatePreview));
+      list.appendChild(div);
+    }
+
+    function setIngestMode(mode) {
+      ingestMode = mode;
+      document.getElementById("mode-paste-btn").classList.toggle("active", mode === "paste");
+      document.getElementById("mode-upload-btn").classList.toggle("active", mode === "upload");
+      document.getElementById("ingest-paste-pane").classList.toggle("hidden", mode !== "paste");
+      document.getElementById("ingest-upload-pane").classList.toggle("hidden", mode !== "upload");
+      invalidatePreview();
+    }
+
+    function openIngestModal(mode) {
+      if (!ingestIsEnabled) {
+        alert("Ingest is disabled on this server (set CASEGRAPH_INGEST_ENABLED=true).");
+        return;
+      }
+      const list = document.getElementById("paste-items-list");
+      if (!list.children.length) addPasteRow();
+      setIngestMode(mode || "paste");
+      document.getElementById("ingest-modal").classList.remove("hidden");
+    }
+
+    function buildIngestRequestInit() {
+      if (ingestMode === "paste") {
+        const rows = Array.from(document.querySelectorAll("#paste-items-list .paste-item"));
+        const articles = rows.map(r => ({
+          title: r.querySelector(".p-title").value.trim(),
+          publisher: r.querySelector(".p-publisher").value.trim(),
+          published_at: r.querySelector(".p-published").value.trim(),
+          canonical_url: r.querySelector(".p-url").value.trim() || null,
+          body: r.querySelector(".p-body").value,
+        }));
+        return {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ articles }),
+        };
+      }
+      const filesInput = document.getElementById("upload-files-input");
+      const fd = new FormData();
+      Array.from(filesInput.files || []).forEach(f => fd.append("files", f));
+      const pub = document.getElementById("upload-publisher").value.trim();
+      const pubAt = document.getElementById("upload-published-at").value.trim();
+      const author = document.getElementById("upload-author").value.trim();
+      if (pub) fd.append("publisher", pub);
+      if (pubAt) fd.append("published_at", pubAt);
+      if (author) fd.append("author", author);
+      return { method: "POST", body: fd };
+    }
+
+    async function runPreview() {
+      const errEl = document.getElementById("ingest-err");
+      const box = document.getElementById("ingest-preview-box");
+      errEl.textContent = "";
+      box.classList.add("hidden");
+      document.getElementById("ingest-confirm-btn").disabled = true;
+
+      if (ingestMode === "upload" && !(document.getElementById("upload-files-input").files || []).length) {
+        errEl.textContent = "Choose at least one .txt, .md, .json, or .html file.";
+        return;
+      }
+      const reqInit = buildIngestRequestInit();
+      const res = await fetch(wsPath("/ingest/preview"), reqInit);
+      const data = await res.json();
+      if (!res.ok) {
+        const msg = typeof data.detail === "string" ? data.detail : (data.detail?.message || "Preview failed.");
+        errEl.textContent = msg;
+        return;
+      }
+
+      const costText = data.estimated_cost_usd === null || data.estimated_cost_usd === undefined
+        ? "unknown pricing"
+        : `$${Number(data.estimated_cost_usd).toFixed(5)}`;
+      const itemsHtml = (data.items || []).map(it => {
+        const stCls = it.status === "ok" ? "ok" : it.status === "duplicate" ? "dup" : "err";
+        return `
+          <div class="quote-box" style="margin-top:6px;">
+            <div class="row" style="justify-content:space-between;">
+              <strong>${esc(it.title || it.item_ref)}</strong>
+              <span class="badge ${stCls}">${esc(it.status)}</span>
+            </div>
+            <div class="meta">${esc(it.publisher || "")} ${it.published_at ? "· " + esc(it.published_at) : ""}</div>
+            ${it.error ? `<div style="color:var(--bad); font-size:0.86rem;">${esc(it.error)}</div>` : ""}
+          </div>
+        `;
+      }).join("");
+
+      box.innerHTML = `
+        <div class="signal">
+          <strong>Estimate before submit</strong>
+          ${esc(data.article_count)} article(s) (${esc(data.new_articles)} new, ${esc(data.duplicate_articles)} duplicate, ${esc(data.error_articles)} error)
+          · ~${esc(data.approx_tokens)} tokens · ~${esc(data.estimated_llm_calls)} LLM calls (${esc(data.model)}) · est. ${esc(costText)}
+        </div>
+        ${itemsHtml}
+      `;
+      box.classList.remove("hidden");
+
+      if (data.can_submit) {
+        lastPreviewPayload = true;
+        document.getElementById("ingest-confirm-btn").disabled = false;
+      } else {
+        errEl.textContent = "Fix validation errors above before submitting.";
+      }
+    }
+
+    async function confirmIngest() {
+      if (!lastPreviewPayload || !currentWsId) return;
+      const errEl = document.getElementById("ingest-err");
+      errEl.textContent = "";
+      const res = await fetch(wsPath("/ingest"), buildIngestRequestInit());
+      const data = await res.json();
+      if (!res.ok) {
+        const msg = typeof data.detail === "string" ? data.detail : (data.detail?.message || "Submit failed.");
+        errEl.textContent = msg;
+        return;
+      }
+      document.getElementById("ingest-modal").classList.add("hidden");
+      document.getElementById("paste-items-list").innerHTML = "";
+      addPasteRow();
+      invalidatePreview();
+      startJobPolling(currentWsId, data.job_id);
+    }
+
+    function renderJobPanel(job) {
+      const panel = document.getElementById("active-job-panel");
+      if (!job) {
+        panel.classList.add("hidden");
+        return;
+      }
+      const pct = job.total > 0 ? Math.round((job.done / job.total) * 100) : 0;
+      const stCls = job.status === "committed" ? "supported" : (job.status === "failed" || job.status === "cancelled") ? "insufficient" : "partially_supported";
+      const itemsHtml = (job.items || []).map(it => `
+        <div class="row" style="justify-content:space-between; font-size:0.86rem; padding:4px 0; border-bottom:1px solid var(--border);">
+          <span>${esc(it.title || it.item_ref)} ${it.error ? `<span style="color:var(--bad);">— ${esc(it.error)}</span>` : ""}</span>
+          <span class="badge">${esc(it.status)}</span>
+        </div>
+      `).join("");
+
+      const actionsHtml = [];
+      if (job.status === "queued" || job.status === "running") {
+        actionsHtml.push(`<button class="danger" id="job-cancel-btn">Cancel job</button>`);
+      }
+      if (job.status === "failed" || job.status === "cancelled") {
+        actionsHtml.push(`<button class="secondary" id="job-retry-btn">Retry failed items</button>`);
+      }
+
+      panel.innerHTML = `
+        <div class="row" style="justify-content:space-between;">
+          <div>
+            <strong>Ingestion job ${esc(job.job_id.slice(0, 10))}</strong>
+            <span class="badge ${stCls}" style="margin-left:8px;">${esc(job.status)}</span>
+          </div>
+          <div class="row">
+            <span class="meta">${esc(job.done)} / ${esc(job.total)} done · LLM calls: ${esc(job.llm_calls_used)}${job.max_llm_calls ? " / " + esc(job.max_llm_calls) : ""}</span>
+            ${actionsHtml.join(" ")}
+          </div>
+        </div>
+        <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
+        ${job.error ? `<div style="color:var(--bad); font-size:0.9rem; margin-bottom:6px;">Error: ${esc(job.error)}</div>` : ""}
+        <div>${itemsHtml}</div>
+      `;
+      panel.classList.remove("hidden");
+
+      const cBtn = document.getElementById("job-cancel-btn");
+      if (cBtn) {
+        cBtn.addEventListener("click", async () => {
+          await fetch(`/workspaces/${encodeURIComponent(currentWsId)}/jobs/${encodeURIComponent(job.job_id)}/cancel`, { method: "POST" });
+          await pollJobOnce(currentWsId, job.job_id);
+        });
+      }
+      const rBtn = document.getElementById("job-retry-btn");
+      if (rBtn) {
+        rBtn.addEventListener("click", async () => {
+          await fetch(`/workspaces/${encodeURIComponent(currentWsId)}/jobs/${encodeURIComponent(job.job_id)}/retry`, { method: "POST" });
+          startJobPolling(currentWsId, job.job_id);
+        });
+      }
+    }
+
+    async function pollJobOnce(wsId, jobId) {
+      if (!wsId || !jobId || wsId !== currentWsId) return false;
+      const res = await fetch(`/workspaces/${encodeURIComponent(wsId)}/jobs/${encodeURIComponent(jobId)}`);
+      if (!res.ok) return false;
+      const job = await res.json();
+      activeJobId = job.job_id;
+      renderJobPanel(job);
+      if (job.status === "queued" || job.status === "running") {
+        return true;
+      }
+      return false;
+    }
+
+    function startJobPolling(wsId, jobId) {
+      if (jobPollTimer) {
+        clearTimeout(jobPollTimer);
+        jobPollTimer = null;
+      }
+      activeJobId = jobId;
+      const tick = async () => {
+        if (wsId !== currentWsId) return;
+        const stillRunning = await pollJobOnce(wsId, jobId);
+        if (stillRunning) {
+          jobPollTimer = setTimeout(tick, 1500);
+        } else {
+          jobPollTimer = null;
+          await loadWorkspaceScope();
+        }
+      };
+      tick();
+    }
+
+    async function loadSampleCase() {
+      if (!ingestIsEnabled) {
+        alert("Ingest is disabled on this server (set CASEGRAPH_INGEST_ENABLED=true).");
+        return;
+      }
+      const res = await fetch("/workspaces/sample", { method: "POST" });
+      const data = await res.json();
+      if (!res.ok) {
+        alert(data.detail || "Failed to load sample case.");
+        return;
+      }
+      await refreshWorkspaces(data.workspace.workspace_id);
+      startJobPolling(data.workspace.workspace_id, data.job_id);
+    }
+
+    document.getElementById("open-ingest-btn").addEventListener("click", () => openIngestModal("paste"));
+    document.getElementById("docs-add-btn").addEventListener("click", () => openIngestModal("paste"));
+    document.getElementById("cta-paste-btn").addEventListener("click", () => openIngestModal("paste"));
+    document.getElementById("cta-upload-btn").addEventListener("click", () => openIngestModal("upload"));
+    document.getElementById("load-sample-btn").addEventListener("click", loadSampleCase);
+    document.getElementById("cta-sample-btn").addEventListener("click", loadSampleCase);
+    document.getElementById("mode-paste-btn").addEventListener("click", () => setIngestMode("paste"));
+    document.getElementById("mode-upload-btn").addEventListener("click", () => setIngestMode("upload"));
+    document.getElementById("add-paste-row-btn").addEventListener("click", () => { addPasteRow(); invalidatePreview(); });
+    document.getElementById("ingest-close-btn").addEventListener("click", () => document.getElementById("ingest-modal").classList.add("hidden"));
+    document.getElementById("ingest-preview-btn").addEventListener("click", runPreview);
+    document.getElementById("ingest-confirm-btn").addEventListener("click", confirmIngest);
+    ["upload-files-input", "upload-publisher", "upload-published-at", "upload-author"].forEach(id => {
+      document.getElementById(id).addEventListener("change", invalidatePreview);
+      document.getElementById(id).addEventListener("input", invalidatePreview);
     });
 
     document.getElementById("ask-btn").addEventListener("click", runAsk);
