@@ -1,7 +1,7 @@
 # CaseGraph — Plan
 
 Author: agent · Date: 2026-12-13 · Spec: `CaseGraph Architecture and Project Specification.md` (§N)
-Status: Phase 0 in progress. Decisions recorded here; blockers flagged at the end.
+Status: Phase 0 **complete** (hygiene, backend safety, gate0 corrections, tests green). Phase 1 next.
 
 This file is the working record required by the development prompt. It holds the read-only
 audit, the decisions I made, and the ordered plan. It is updated as phases complete.
@@ -86,6 +86,7 @@ audit, the decisions I made, and the ordered plan. It is updated as phases compl
 - **D5 — Snapshot `known_at`:** first test whether back-dating is supported on write; if not, use real batch timestamps (spec D7). Record in `gate0.md`.
 - **D6 — Deployment target:** package FastAPI + Streamlit as one image; the deployed product runs the **incident fixture** (small, self-contained), never the 609-doc bench graph. Host TBD (blocker B3).
 - **D7 — `benchmark/` folder:** reproduction harness only (config + splits + frozen report + `run.sh`/README). It orchestrates `src/casegraph`; **no benchmark-only code paths** (rule 4).
+- **D8 — D/F source check.** `gateway.verify_sources` asserts every CaseGraph version in `source_map.json` (its **values**) is a source id present in the graph — `build_graph` writes `source_id = version_id` — and raises `GraphSourceError` otherwise. `source_map` **keys** (graph `source_version`s) are content-derived from the same body, so an equal source-id set implies the same content. Verified: a run against an empty graph aborts with `missing 609/609 expected sources`.
 
 ---
 
@@ -113,3 +114,13 @@ Legend: S ≈ small, M ≈ medium, L ≈ large.
 - **B3 — Deploy host.** The submission needs a live site. Need the host/credentials (Fly.io / Render / Railway / HF Spaces / other).
 
 Until answered I proceed with Phase 0 (unblocked) and the synthetic-fixture parts of Phase 2.
+
+---
+
+## 5. Phase 0 — done (verified)
+
+- **Git:** `git init -b main`; hardened `.gitignore` (graphs/stores, dataset download, eval outputs, incident article text, secrets all ignored — 53 files committed, no large blobs); first commit `4eb1eef`. Lockfile already present (`requirements.lock.txt`).
+- **Backend safety:** `GatewayConfig.extraction` added; `GraphGateway.backend`, `.graph_description`, `.list_source_ids()`, `.verify_sources()`; runner records backend/graph/source_map hash/extraction/answer_mode/embedder/model/git and **aborts** on a source mismatch; `report.md` header prints every component and a **NOT RESULTS** banner when a stub answerer / hashing embedder / regex extraction is used.
+- **Evidence:** `.venv/bin/python -m ruff check src tests scripts` → *All checks passed*; `.venv/bin/python -m pytest -q` → **32 passed**; new `tests/test_backend_safety.py` → 3 passed; a real runner invocation against an empty graph exited 1 with `GraphSourceError: … missing 609/609 expected sources`.
+- **gate0.md:** the dev-tuning section is retracted as results and the ablation conclusions (depth / answerability / header) softened to "not conclusive"; measured platform findings (build scaling, resolver behaviour, Kuzu buffer pool) kept.
+- **Not verified:** correctness of `_ops.source_ids` on a live HydraDB (no instance running this session) — the same primitive backs the round-trip test on Kuzu only. Flagged for the Phase 5 HydraDB build.

@@ -12,6 +12,7 @@ import asyncio
 import hashlib
 import json
 import math
+import os
 import statistics
 import subprocess
 import time
@@ -95,6 +96,18 @@ def git_sha() -> str | None:
         ).stdout.strip()
     except (OSError, subprocess.CalledProcessError):
         return None
+
+
+def file_hash(path: str | Path) -> str | None:
+    p = Path(path)
+    if not p.exists():
+        return None
+    return hashlib.sha256(p.read_bytes()).hexdigest()[:16]
+
+
+def answer_mode() -> str:
+    """Which answerer the run will use. Recorded in the run record (rule 5)."""
+    return "llm" if os.environ.get("OPENAI_API_KEY") else "mock"
 
 
 def build_retrievers(
@@ -325,13 +338,17 @@ async def run(
     run_id = f"{datetime.now(UTC):%Y%m%dT%H%M%S}-{split}"
     gateway: GraphGateway | None = None
     source_map: dict[str, str] | None = None
+    source_map_file: Path | None = None
+    source_check: dict[str, list[str]] | None = None
     if GRAPH_SYSTEMS & set(systems):
         gateway = GraphGateway.from_eval_yaml(config_path)
         await gateway.__aenter__()
-        map_file = source_map_path(cfg)
-        if not map_file.exists():
-            raise RuntimeError(f"graph systems need {map_file}; run `make build-graph` first")
-        source_map = json.loads(map_file.read_text())
+        source_map_file = source_map_path(cfg)
+        if not source_map_file.exists():
+            raise RuntimeError(f"graph systems need {source_map_file}; run `make build-graph` first")
+        source_map = json.loads(source_map_file.read_text())
+        # Phase 0 safety: abort loudly if the graph lacks these sources (wrong backend).
+        source_check = await gateway.verify_sources(source_map)
 
     try:
         retrievers = build_retrievers(
@@ -375,22 +392,53 @@ async def run(
         for system in systems
     }
 
-    meta = {
+    embedder_name = getattr(embedder, "name", "?")
+    mode = answer_mode()
+    extraction = (
+        gateway.config.extraction
+        if gateway is not None
+        else cfg.get("store", {}).get("extraction", "regex")
+    )
+    # Rule 5: any run using a stub answerer / hashing embedder / regex extraction
+    # must say so in its header, and its numbers must not be called results.
+    non_default: list[str] = []
+    if mode != "llm":
+        non_default.append(f"answerer={mode} (extractive stub, not an LLM)")
+    if str(embedder_name).startswith("hashing"):
+        non_default.append(f"embedder={embedder_name} (not a semantic model)")
+    if extraction != "llm":
+        non_default.append(f"extraction={extraction} (not LLM extraction)")
+
+    run_record = {
         "run_id": run_id,
         "split": split,
         "systems": systems,
         "n_questions": len(selected),
+        "backend": gateway.backend if gateway is not None else None,
+        "graph": gateway.graph_description if gateway is not None else None,
+        "source_map": str(source_map_file) if source_map_file is not None else None,
+        "source_map_hash": file_hash(source_map_file) if source_map_file is not None else None,
+        "extraction": extraction,
+        "answer_mode": mode,
+        "embedder": embedder_name,
         "model": answerer.model,
-        "embedder": getattr(embedder, "name", "?"),
         "config_hash": config_hash(config_path),
         "git_sha": git_sha(),
         "created_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        "source_check": {
+            "expected": len(source_map) if source_map else 0,
+            "missing": len(source_check["missing"]) if source_check else 0,
+            "extra": len(source_check["extra"]) if source_check else 0,
+        },
+        "non_default": non_default,
     }
+    meta = dict(run_record)
     data = {"meta": meta, "overall": overall, "by_type": by_type}
 
     out_root = Path(output_dir or paths.get("results", "results"))
     run_dir = out_root / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "run_record.json").write_text(json.dumps(run_record, indent=2) + "\n")
     with (run_dir / "results.jsonl").open("w") as handle:
         for row in rows:
             handle.write(json.dumps(asdict(row)) + "\n")

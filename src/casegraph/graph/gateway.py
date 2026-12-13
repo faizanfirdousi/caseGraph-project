@@ -19,6 +19,15 @@ from selfgraph.ids import entity_id as sg_entity_id
 Backend = Literal["hydradb", "kuzu"]
 
 
+class GraphSourceError(RuntimeError):
+    """Raised when the graph does not contain the sources a run expects.
+
+    Signals that the graph was built on a different backend or from a different
+    corpus than ``source_map.json`` describes. Phase 0 requires this to abort
+    loudly rather than silently read a partial graph.
+    """
+
+
 @dataclass
 class GatewayConfig:
     backend: Backend = "hydradb"
@@ -31,6 +40,9 @@ class GatewayConfig:
     # Entity-resolution mode ("exact" avoids the fuzzy full-scan that makes large
     # builds superlinear). None keeps the SelfGraph preset default.
     resolver: str | None = None
+    # Extraction tier for insert.text when no per-call facts are supplied
+    # ("regex" | "spacy" | "llm"). Reported in the run record (rule 5).
+    extraction: str = "regex"
     # Record raw SDK payloads under this dir when set (Gate 0 / tests).
     raw_log_dir: str | None = None
 
@@ -72,6 +84,7 @@ class GraphGateway:
                 kuzu_path=store.get("kuzu_path", "data/graphs/dev.kuzu"),
                 kuzu_buffer_mb=store.get("kuzu_buffer_mb", 1024),
                 resolver=store.get("resolver"),
+                extraction=store.get("extraction", "regex"),
             )
         )
 
@@ -87,7 +100,7 @@ class GraphGateway:
         self._graph = SelfGraph(
             self._make_store(),
             namespace=self.config.namespace,
-            extraction="regex",  # LLM extraction opted in per insert via llm= / caller
+            extraction=self.config.extraction,  # reported in the run record (rule 5)
             resolver=self.config.resolver,
         )
         await self._graph.__aenter__()
@@ -107,6 +120,48 @@ class GraphGateway:
     def entity_id(self, type_name: str, name: str) -> str:
         """Deterministic SelfGraph entity id (corporate suffixes stripped for orgs)."""
         return sg_entity_id(type_name, name)
+
+    @property
+    def backend(self) -> str:
+        return self.config.backend
+
+    @property
+    def graph_description(self) -> str:
+        """Human-readable location of the graph this gateway reads."""
+        if self.config.backend == "hydradb":
+            return f"{self.config.uri} (ns={self.config.namespace})"
+        return str(self.config.kuzu_path)
+
+    async def list_source_ids(self) -> list[str]:
+        """Source ids recorded in the namespace (read-only; for safety checks only)."""
+        import selfgraph._ops as sg_ops
+
+        reader = await self.graph._reader()
+        return await sg_ops.source_ids(reader, self.config.namespace)
+
+    async def verify_sources(
+        self, source_map: dict[str, str], *, strict: bool = True
+    ) -> dict[str, list[str]]:
+        """Assert every CaseGraph version in ``source_map`` exists in the graph.
+
+        ``build_graph`` writes ``source_id = version_id``, so the graph's source
+        ids are exactly the map's values. A mismatch means the graph was built on
+        a different backend (e.g. Kuzu) or from a different corpus than the map
+        describes, and retrieval would silently return nothing — fail loudly.
+        """
+        present = set(await self.list_source_ids())
+        expected = set(source_map.values())
+        missing = sorted(expected - present)
+        extra = sorted(present - expected)
+        if strict and missing:
+            example = ", ".join(missing[:3])
+            raise GraphSourceError(
+                f"graph backend={self.backend} [{self.graph_description}] is missing "
+                f"{len(missing)}/{len(expected)} expected sources (e.g. {example}). "
+                "Rebuild the graph on this backend (`make build-graph`), or set "
+                "CASEGRAPH_BACKEND=kuzu to match the graph that was built."
+            )
+        return {"missing": missing, "extra": extra}
 
     def _record(self, method: str, args: dict[str, Any], result: Any, error: str | None = None) -> None:
         call = RawCall(method=method, args=args, result=_to_plain(result), error=error)

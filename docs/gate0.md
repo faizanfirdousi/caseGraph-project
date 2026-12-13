@@ -126,9 +126,19 @@ stays superlinear.
 - System D/F graph-query latency on the full Kuzu graph is ≈ 11.5 s p50 (BFS + scans),
   well above the lexical systems.
 
-## Dev tuning — measured 13 December 2026
+## Dev tuning — INDICATIVE ONLY, not results (13 December 2026)
 
-Graph built on Kuzu (`CASEGRAPH_BACKEND=kuzu`), embedder `hashing-256`, answerer `gpt-4o-mini` (cached). Headline run: `results/20261213T075549-dev/`.
+> **Retracted as results (working rule 5).** These numbers came from a run with a
+> **stub answerer**, a **`hashing-256` embedder** and **regex extraction**, and the
+> ablations used the **fast split (n=20)**. Accuracy is 0.250 for every system (only
+> null questions are handled) and cost is $0.00000, so Null-R and Cit.Prec are
+> **vacuous** — nothing meaningful is cited. The ablation conclusions recorded in
+> this section are **not supported**: the samples are tiny, the bootstrap intervals
+> overlap, and the stub answerer never abstains on its own. Read everything below as
+> a smoke test that the harness runs end to end — not as evidence about retrieval
+> quality. Phase 1 replaces the stub components; Phase 5 re-tunes on the dev split.
+
+Graph built on Kuzu (`CASEGRAPH_BACKEND=kuzu`), embedder `hashing-256`, answerer `mock` (stub). Indicative run: `results/20261213T075549-dev/`. (The previous note said the answerer was `gpt-4o-mini`; it was the offline stub — corrected.)
 
 **Six systems, dev split (100 questions, 25 per type), macro overall**
 
@@ -141,25 +151,25 @@ Graph built on Kuzu (`CASEGRAPH_BACKEND=kuzu`), embedder `hashing-256`, answerer
 | E (A+B RRF) | 0.466 | 0.255 | 0.515 | 1.000 | 1.000 | 4.6 |
 | F (B+D RRF) | 0.394 | 0.202 | 0.389 | 1.000 | 1.000 | 11237 |
 
-Citation precision is 1.000 for every system (the verifier rejects any ungrounded quote). D has the best precision at 5; A has slightly higher recall but far lower precision. Ablation 1 (D vs A/B/E) is therefore: D wins on Precision@5 and ties/nears on MRR, A wins on Recall@5.
+Citation precision is 1.000 for every system, but this is **vacuous**: the stub answerer cites and the deterministic verifier accepts; nothing is ever rejected. The retrieval columns (Recall@5 / Prec@5 / MRR) compare how the systems **rank passages** and do not reflect answer quality. On ranking alone, D has the best Precision@5 and A the best Recall@5.
 
-**Ablation 2 — BFS depth (system D, fast split, 20 questions)**
+**Ablation 2 — BFS depth (system D, fast split, 20 questions) — NOT CONCLUSIVE**
 
 | Depth | Recall@5 | Prec@5 | MRR | Null-R | p50 ms |
 | --- | --- | --- | --- | --- | --- |
 | 1 | 0.537 | 0.611 | 0.917 | 0.889 | 7797 |
-| 2 | **0.606** | **0.731** | 0.917 | 1.000 | 11051 |
+| 2 | 0.606 | 0.731 | 0.917 | 1.000 | 11051 |
 | 3 | 0.606 | 0.731 | 0.917 | 1.000 | 11098 |
 
-Depth 3 is **byte-identical** to depth 2 (BFS saturates at the connected component), so depth 3 is pure waste. Depth 1 is ~30 % faster but loses ~7 pts recall and ~12 pts precision. **Depth 2 is fixed** (`bfs_depth: 2`).
+Depth 3 returned output identical to depth 2 in this run — a **saturation observation** (BFS reaches the whole connected component), not a tuned optimum. Depth 1 looks faster and slightly worse, but at n=20 with overlapping intervals this does not establish a difference. `bfs_depth: 2` is a **reasonable default**, not a confirmed setting; Phase 5 re-tunes it on the dev split with paired bootstrap intervals.
 
-**Ablation 3 — answerability gate off (system D, fast split)**
+**Ablation 3 — answerability gate off (system D, fast split) — NOT CONCLUSIVE**
 
-With the gate off, D's Accuracy collapses to 0.000 (`Null-R` → 0.000) while every retrieval metric is unchanged (Recall@5 0.606, Prec@5 0.731). The gate is post-retrieval and is what earns null-query accuracy. **Keep `answerability_enabled: true`.**
+With the gate off, D's accuracy falls to 0.000 because the stub answerer never abstains on its own — the gate is the **only** abstention source here. That is a real mechanism-level observation (the gate is load-bearing for null questions when the answerer never abstains), but it is not evidence about answerability quality, and n=20 is too small to tune the gate. Keep `answerability_enabled: true`; re-examine once Phase 1 supplies a real answerer.
 
-**Ablation 4 — passage header off (all systems, fast split)**
+**Ablation 4 — passage header off (all systems, fast split) — NOT CONCLUSIVE**
 
-Removing the publisher/date header leaves Recall@5 essentially unchanged (A 0.745, B 0.231, C 0.338, D 0.606, F 0.509) with small Precision@5 shifts. The graph's temporal edge does not depend on the packer header.
+Removing the publisher/date header left Recall@5 roughly unchanged in this 20-question run (A 0.745, B 0.231, C 0.338, D 0.606, F 0.509). This does **not** establish that the header is irrelevant. Keep the header: it carries the publisher/date provenance the product requires.
 
 **Latency note.** D and F are ~11 s p50 on the full Kuzu graph versus <10 ms for the lexical systems — the graph query cost (seed scan + BFS over an unindexed store) dominates. This is the main tuning liability and the reason tuning ran on the fast split.
 

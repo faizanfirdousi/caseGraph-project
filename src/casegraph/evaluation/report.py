@@ -56,9 +56,26 @@ def render_report(data: dict) -> str:
     lines.append("")
     lines.append(f"- Run: `{meta['run_id']}`  ·  created {meta['created_at']}")
     lines.append(f"- Systems: {', '.join(systems)}  ·  questions: {meta['n_questions']}")
-    lines.append(f"- Answer model: `{meta['model']}`  ·  embedder: `{meta['embedder']}`")
-    lines.append(f"- Config hash: `{meta['config_hash']}`  ·  git: `{meta.get('git_sha') or 'n/a'}`")
+    lines.append(
+        f"- Backend: `{meta.get('backend') or '—'}`  ·  graph: `{meta.get('graph') or '—'}`"
+    )
+    lines.append(
+        f"- Extraction: `{meta.get('extraction', '?')}`  ·  answerer: `{meta.get('answer_mode', '?')}`"
+        f"  ·  answer model: `{meta.get('model', '?')}`  ·  embedder: `{meta.get('embedder', '?')}`"
+    )
+    lines.append(
+        f"- Config hash: `{meta['config_hash']}`  ·  source_map: `{meta.get('source_map_hash') or 'n/a'}`"
+        f"  ·  git: `{meta.get('git_sha') or 'n/a'}`"
+    )
     lines.append("")
+    non_default = meta.get("non_default") or []
+    if non_default:
+        lines.append(
+            "> **NOT RESULTS.** This run uses non-default components: "
+            + "; ".join(non_default)
+            + ". Per working rule 5 these numbers must not be cited as results."
+        )
+        lines.append("")
     lines.append(
         "> Split is **self-defined** and stratified (MultiHop-RAG has no official split; Gate 0). "
         "Per-type samples are small, so per-type numbers are indicative, not conclusive. "
