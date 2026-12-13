@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
+from dotenv import dotenv_values
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
@@ -123,14 +124,20 @@ async def bootstrap_workspace(
     if seed_data is None and seed_path.exists():
         seed_data = json.loads(seed_path.read_text(encoding="utf-8"))
 
+    env_file_vals = dotenv_values(".env") if Path(".env").exists() else {}
     has_openai = bool(os.environ.get("OPENAI_API_KEY", "").strip())
     has_openrouter = bool(os.environ.get("OPENROUTER_API_KEY", "").strip())
     has_key = has_openai or has_openrouter
     allow_demo_stub = os.environ.get("CASEGRAPH_DEMO_MODE", "").lower() == "stub"
 
-    default_model = (
-        "openrouter/openai/gpt-4o-mini" if (has_openrouter and not has_openai) else "gpt-4o-mini"
+    # Prefer OpenRouter if OPENROUTER_API_KEY is configured in .env without OPENAI_API_KEY
+    # (prevents a stale OPENAI_API_KEY in the shell from hijacking model routing).
+    prefer_openrouter = has_openrouter and (
+        bool((env_file_vals.get("OPENROUTER_API_KEY") or "").strip())
+        and not bool((env_file_vals.get("OPENAI_API_KEY") or "").strip())
+        or not has_openai
     )
+    default_model = "openrouter/openai/gpt-4o-mini" if prefer_openrouter else "gpt-4o-mini"
     chosen_model = os.environ.get("CASEGRAPH_MODEL", default_model)
 
     llm_client = llm_override
