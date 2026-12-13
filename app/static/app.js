@@ -440,18 +440,24 @@ async function runAsk() {
       ])
     : null;
 
+  const missingTerms = (data.broken_chain?.ungrounded_terms || []).filter(Boolean);
   const brokenNode = data.broken_chain
     ? el("div", { className: "quote-box", style: { borderLeftColor: "var(--bad)" } }, [
         el("strong", null, "Broken evidence chain: "),
-        `${data.broken_chain.reason || ""} (missing: ${(data.broken_chain.ungrounded_terms || []).join(", ")})`,
+        `${data.broken_chain.reason || ""}${missingTerms.length ? ` (missing: ${missingTerms.join(", ")})` : ""}`,
       ])
     : null;
+
+  const verifiedCount = sig.support?.verified_claims ?? 0;
+  const indepBadgeText = (data.status === "insufficient" || verifiedCount === 0)
+    ? `Retrieved ${sig.source?.articles ?? 0} article(s) (${sig.source?.independent_clusters ?? 0} independent source cluster(s))`
+    : ((data.independence || {}).badge || "");
 
   box.replaceChildren(
     el("div", { className: "card" }, [
       el("div", { className: "row", style: { justifyContent: "space-between" } }, [
         el("span", { className: `badge ${data.status || ""}` }, data.status || ""),
-        el("span", { className: "badge indep" }, (data.independence || {}).badge || ""),
+        el("span", { className: "badge indep" }, indepBadgeText),
       ]),
       el("h2", { style: { margin: "12px 0 6px" } }, data.answer || ""),
       el("div", { className: "grid4" }, [
@@ -870,7 +876,7 @@ function renderJobPanel(job) {
       ]),
     ]),
     el("div", { className: "progress-track" }, el("div", { className: "progress-fill", style: { width: `${pct}%` } })),
-    job.error ? el("div", { style: { color: "var(--bad)", fontSize: "0.9rem", marginBottom: "6px" } }, `Error: ${job.error}`) : null,
+    ...(job.error ? [el("div", { style: { color: "var(--bad)", fontSize: "0.9rem", marginBottom: "6px" } }, `Error: ${job.error}`)] : []),
     el("div", null, itemRows)
   );
   panel.classList.remove("hidden");

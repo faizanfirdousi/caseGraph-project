@@ -512,6 +512,61 @@ async def test_step_b_full_acceptance_invariants(tmp_path: Path) -> None:
         assert len(asked["rejected_claims"]) == 1
         assert asked["status"] == "insufficient"
         assert asked["confidence_signals"]["support"]["rejected_claims"] == 1
+        assert asked["broken_chain"] is not None
+
+        # (vii) Verified partial answer survives meta/synonym query terms; insufficient w/ all terms has no fake broken_chain
+        partial_ans = Answerer(
+            DiskCache(tmp_path / "cache_partial"),
+            mode="llm",
+            completion_fn=lambda _msgs: json.dumps(
+                {
+                    "answer": "Port Authority reported 14 damaged containers; cause remains under investigation.",
+                    "status": "partially_supported",
+                    "claims": [
+                        {
+                            "text": "14 shipping containers damaged",
+                            "document_id": auth_doc,
+                            "quote": "The Meridian Port Authority reported that 14 shipping containers were damaged",
+                            "published_at": "2026-11-04T08:30:00Z",
+                        }
+                    ],
+                    "unknowns": ["Final root cause pending investigation."],
+                }
+            ),
+        )
+        partial_res = await ask_incident(
+            store=store,
+            gateway=gw,
+            answerer=partial_ans,
+            question="What relationships connect Port Meridian, containers, and investigators?",
+            known_at=None,
+        )
+        assert partial_res["status"] == "partially_supported"
+        assert len(partial_res["claims"]) == 1
+        assert partial_res["broken_chain"] is None
+        assert partial_res["confidence_signals"]["extraction"]["mean_confidence"] is not None
+
+        empty_insuff = Answerer(
+            DiskCache(tmp_path / "cache_insuff"),
+            mode="llm",
+            completion_fn=lambda _msgs: json.dumps(
+                {
+                    "answer": "Insufficient information.",
+                    "status": "insufficient",
+                    "claims": [],
+                    "unknowns": ["Authority did not confirm cause."],
+                }
+            ),
+        )
+        insuff_res = await ask_incident(
+            store=store,
+            gateway=gw,
+            answerer=empty_insuff,
+            question="Port Meridian containers?",
+            known_at=None,
+        )
+        assert insuff_res["status"] == "insufficient"
+        assert insuff_res["broken_chain"] is None
 
     store.close()
 

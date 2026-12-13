@@ -107,9 +107,12 @@ class Answerer:
         *,
         system_id: str = "",
         graph_path: list[str] | None = None,
+        system_prompt: str | None = None,
+        prompt_version: str | None = None,
     ) -> Answer:
         effective_model = self.model if self.mode == "llm" else "stub"
-        key = cache_key(effective_model, self.prompt_version, question, context_hash(packed.context_text))
+        effective_pv = prompt_version or self.prompt_version
+        key = cache_key(effective_model, effective_pv, question, context_hash(packed.context_text))
         cached = self.cache.get(key)
         if cached is not None:
             answer = _from_dict(cached, cached=True)
@@ -118,7 +121,7 @@ class Answerer:
             return answer
 
         if self.mode == "llm":
-            answer = self._llm(question, packed, graph_path)
+            answer = self._llm(question, packed, graph_path, system_prompt=system_prompt)
         else:
             answer = self._mock(question, packed)
         self.cache.set(key, _to_dict(answer), model=effective_model)
@@ -148,14 +151,22 @@ class Answerer:
             unknowns=["stub answerer (--allow-stub): extractive stub, not an LLM"],
         )
 
-    def _llm(self, question: str, packed: PackedContext, graph_path: list[str] | None) -> Answer:
+    def _llm(
+        self,
+        question: str,
+        packed: PackedContext,
+        graph_path: list[str] | None,
+        *,
+        system_prompt: str | None = None,
+    ) -> Answer:
         import json
 
         import litellm
 
+        active_prompt = system_prompt or PROMPT
         if self._completion_fn is not None:
             messages = [
-                {"role": "system", "content": PROMPT},
+                {"role": "system", "content": active_prompt},
                 {"role": "user", "content": f"{packed.context_text}\n\nQuestion: {question}"},
             ]
             content = self._completion_fn(messages)
@@ -163,7 +174,7 @@ class Answerer:
         else:
             require_api_key(f"Answerer (mode=llm, model={self.model})", model=self.model)
             messages = [
-                {"role": "system", "content": PROMPT},
+                {"role": "system", "content": active_prompt},
                 {"role": "user", "content": f"{packed.context_text}\n\nQuestion: {question}"},
             ]
             extra = {"drop_params": True} if self.model.startswith("gemini/") else {}

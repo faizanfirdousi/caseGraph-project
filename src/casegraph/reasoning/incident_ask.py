@@ -8,10 +8,10 @@ from dataclasses import asdict
 from typing import Any
 
 from casegraph.ingestion.validate import locate_quote_span
-from casegraph.reasoning.answer import PROMPT, Answerer, context_hash
+from casegraph.reasoning.answer import Answerer, context_hash
 from casegraph.reasoning.answerability import AnswerabilityGate
 from casegraph.reasoning.independence import summarize_independence
-from casegraph.reasoning.snapshot import claims_at_snapshot
+from casegraph.reasoning.snapshot import claims_at_snapshot, list_snapshots
 from casegraph.reasoning.verify import verify_claims
 from casegraph.retrieval.bm25 import BM25Retriever
 from casegraph.retrieval.fusion import FusionRetriever, by_document
@@ -21,6 +21,18 @@ from casegraph.retrieval.protocol import PassageRecord, RetrievalRequest
 from casegraph.storage.cache import cache_key
 from casegraph.storage.sqlite import EvidenceStore
 from casegraph.workspaces.costs import estimate_tokens
+
+INCIDENT_ASK_PROMPT_VERSION = "incident-ask-v1"
+
+INCIDENT_ASK_PROMPT = """You answer investigative case questions using ONLY the numbered evidence passages below. Attribute claims to the sources cleanly and never assert beyond the passages.
+Return a single JSON object with these exact keys:
+  "answer": concise, attributed answer directly grounded in the passages (1-3 sentences max; use "Insufficient information." only when status is "insufficient").
+  "status": one of "supported", "partially_supported", "insufficient":
+    - "supported": the passages directly establish the full answer.
+    - "partially_supported": the passages verify relevant facts, attributions, or partial context for the question, even if some detail remains unconfirmed (e.g. an ongoing investigation, general background rather than a specific entity, or partial roles). Summarize only what is verified and put what remains unconfirmed in "unknowns".
+    - "insufficient": the passages contain no relevant evidence addressing the question (set "answer" to "Insufficient information." and "claims" to []).
+  "claims": list of {"text", "document_id", "quote", "published_at"} where every "quote" is copied verbatim from a passage and "document_id" matches that passage's header (empty list [] only when status is "insufficient").
+  "unknowns": list of specific gaps or unconfirmed details not established by the passages."""
 
 
 def load_incident_records(store: EvidenceStore, *, known_at: str | None = None) -> list[PassageRecord]:
@@ -123,25 +135,33 @@ async def ask_incident(
     )
 
     effective_model = answerer.model if answerer.mode == "llm" else "stub"
+    ask_pv = INCIDENT_ASK_PROMPT_VERSION
+    ask_sys = INCIDENT_ASK_PROMPT
     ask_ck = cache_key(
-        effective_model, answerer.prompt_version, question, context_hash(packed.context_text)
+        effective_model, ask_pv, question, context_hash(packed.context_text)
     )
     will_call_llm = answerer.mode == "llm" and answerer.cache.get(ask_ck) is None
     user_prompt = f"{packed.context_text}\n\nQuestion: {question}"
     res_tok = (
-        before_llm_call("ask", effective_model, PROMPT, user_prompt)
+        before_llm_call("ask", effective_model, ask_sys, user_prompt)
         if (will_call_llm and before_llm_call is not None)
         else None
     )
     try:
-        answer = answerer.answer(question, packed, system_id="incident")
+        answer = answerer.answer(
+            question,
+            packed,
+            system_id="incident",
+            system_prompt=ask_sys,
+            prompt_version=ask_pv,
+        )
     except Exception:
         if on_llm_abort is not None and res_tok is not None:
             on_llm_abort(res_tok)
         raise
 
     if will_call_llm and not answer.cached and on_llm_usage is not None:
-        in_tok = estimate_tokens(PROMPT + "\n" + user_prompt)
+        in_tok = estimate_tokens(ask_sys + "\n" + user_prompt)
         out_raw = json.dumps(
             {
                 "answer": answer.answer,
@@ -161,12 +181,6 @@ async def ask_incident(
             res_tok,
             reported_cost,
         )
-    gate = AnswerabilityGate(enabled=True, max_missing=2)
-    gate_report = gate.evaluate(question, packed)
-    status = answer.status
-    if gate_report.insufficient and status == "supported":
-        status = "insufficient"
-
     passages_by_doc: dict[str, list[str]] = {}
     for p in packed.passages:
         passages_by_doc.setdefault(p.document_id, []).append(p.text)
@@ -175,8 +189,14 @@ async def ask_incident(
         answer.claims,
         passages_by_doc=passages_by_doc,
         known_document_ids={r.document_id for r in records},
-        prior_status=status,
+        prior_status=answer.status,
     )
+
+    gate = AnswerabilityGate(enabled=True, max_missing=2)
+    gate_report = gate.evaluate(question, packed)
+    final_status = verified.status
+    if gate_report.insufficient and final_status == "supported":
+        final_status = "partially_supported" if verified.ok_claims else "insufficient"
 
     # Enrich verified claims with version_id and character spans for UI document reader jumping
     doc_versions: dict[str, tuple[str, str]] = {}
@@ -213,27 +233,41 @@ async def ask_incident(
     cited_docs = [c.document_id for c in verified.ok_claims] or list(dict.fromkeys(packed.document_ids))
     indep = summarize_independence(store, cited_docs)
 
-    snap_claims = claims_at_snapshot(store, known_at, as_of=as_of) if known_at else []
+    snaps = list_snapshots(store)
+    eff_known_at = known_at or (snaps[-1].known_at if snaps else None)
+    snap_claims = claims_at_snapshot(store, eff_known_at, as_of=as_of) if eff_known_at else []
     confs = [c.extraction_confidence for c in snap_claims if c.extraction_confidence is not None]
     mean_ext_conf = (sum(confs) / len(confs)) if confs else None
 
     broken_chain = None
-    if verified.status == "insufficient" or gate_report.insufficient:
-        broken_chain = {
-            "ungrounded_terms": list(gate_report.missing),
-            "reason": "; ".join(gate_report.reasons) if gate_report.reasons else "Evidence does not connect all query terms.",
-        }
+    if final_status == "insufficient":
+        if gate_report.insufficient and gate_report.missing:
+            broken_chain = {
+                "ungrounded_terms": list(gate_report.missing),
+                "reason": "; ".join(gate_report.reasons),
+            }
+        elif verified.rejected:
+            broken_chain = {
+                "ungrounded_terms": [],
+                "reason": "Cited claims could not be verified in the retrieved passages.",
+            }
 
     top_score = max((p.score for p in packed.passages), default=0.0)
     final_answer = (
         "Insufficient information."
-        if verified.status == "insufficient" or not answer.answer
+        if final_status == "insufficient" or not answer.answer
         else answer.answer
     )
 
+    unknowns_out = list(answer.unknowns)
+    if final_status == "insufficient":
+        for r in gate_report.reasons:
+            if r not in unknowns_out:
+                unknowns_out.append(r)
+
     return {
         "answer": final_answer,
-        "status": verified.status,
+        "status": final_status,
         "claims": enriched_claims,
         "rejected_claims": [
             {"text": rc.text, "document_id": rc.document_id, "quote": rc.quote, "reason": reason}
@@ -241,7 +275,7 @@ async def ask_incident(
         ],
         "graph_path": answer.graph_path or [p.header for p in packed.passages[:3]],
         "independence": asdict(indep),
-        "unknowns": list(answer.unknowns) + list(gate_report.reasons),
+        "unknowns": unknowns_out,
         "broken_chain": broken_chain,
         "confidence_signals": {
             "retrieval": {"documents_packed": len(set(packed.document_ids)), "top_score": round(top_score, 4)},
