@@ -1,0 +1,40 @@
+PYTHON ?= .venv/bin/python
+PIP ?= .venv/bin/pip
+SPLIT ?= dev
+SYSTEMS ?= A,B,C,D,E,F
+
+.PHONY: install hydradb-up hydradb-down gate0 ingest build-graph graph eval eval-fast test lint
+
+install:
+	$(PIP) install -e ".[dev]"
+	$(PIP) freeze > requirements.lock.txt
+
+hydradb-up:
+	./scripts/hydradb_up.sh
+
+hydradb-down:
+	docker rm -f hydradb || true
+
+gate0:
+	$(PYTHON) scripts/gate0_probe.py --backend hydradb
+
+ingest:
+	$(PYTHON) -m casegraph.ingestion.register --config eval.yaml
+
+build-graph:
+	$(PYTHON) -m casegraph.graph.build --config eval.yaml
+
+graph: ingest build-graph
+	@echo "L1 corpus registered and L2 graph built."
+
+eval:
+	$(PYTHON) -m casegraph.evaluation.runner --split $(SPLIT) --systems $(SYSTEMS)
+
+eval-fast:
+	$(PYTHON) -m casegraph.evaluation.runner --split fast --systems $(SYSTEMS) --limit 20
+
+test:
+	$(PYTHON) -m pytest -q
+
+lint:
+	$(PYTHON) -m ruff check src tests scripts

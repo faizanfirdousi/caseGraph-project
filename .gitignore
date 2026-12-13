@@ -1,0 +1,36 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# HydraDB local instance (volume + auth token)
+.hydradb/
+
+# Graphs and stores — large and regenerable (`make build-graph`)
+*.kuzu/
+*.kuzu.*
+data/graphs/
+data/sqlite/
+data/cache/
+data/gate0/*.json
+!data/gate0/.gitkeep
+
+# Third-party benchmark dataset download (regenerable)
+data/raw/
+
+# Real incident article text stays local (rule 6 — never commit article text)
+data/incident/articles/
+
+# Eval outputs (large; the frozen report is copied into benchmark/)
+results/
+
+# Secrets
+.env
+.env.*
+.DS_Store
+*.sqlite
+*.sqlite-*

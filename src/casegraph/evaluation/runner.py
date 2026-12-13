@@ -1,0 +1,453 @@
+"""Evaluation runner: six retrieval systems, one answer model, MultiHop-RAG (§8).
+
+Imports the shared retrieval, answerer, verifier and metrics — never reimplements
+them (repository rule, §10). Writes ``results/<run_id>/`` (JSONL + report.md) and
+persists to SQLite.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import hashlib
+import json
+import math
+import statistics
+import subprocess
+import time
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import yaml
+
+from casegraph.evaluation.metrics import answer_correct, evidence_metrics
+from casegraph.evaluation.multihop import (
+    corpus_by_url,
+    gold_document_ids,
+    is_null_question,
+    load_corpus,
+    load_qa,
+)
+from casegraph.evaluation.report import METRIC_COLUMNS, render_report
+from casegraph.evaluation.splits import build_splits, load_splits, select_split, write_splits
+from casegraph.evaluation.stats import bootstrap_ci
+from casegraph.graph.build import source_map_path
+from casegraph.graph.gateway import GraphGateway
+from casegraph.ingestion.register import register_corpus
+from casegraph.reasoning.answer import Answerer
+from casegraph.reasoning.answerability import AnswerabilityGate
+from casegraph.reasoning.verify import verify_claims
+from casegraph.retrieval.bm25 import BM25Retriever
+from casegraph.retrieval.fusion import FusionRetriever, by_document
+from casegraph.retrieval.graph import GraphRetriever
+from casegraph.retrieval.packer import pack_candidates
+from casegraph.retrieval.protocol import RetrievalRequest, load_records
+from casegraph.retrieval.vector import MetadataVectorRetriever, VectorRetriever, default_embedder
+from casegraph.storage.cache import DiskCache
+from casegraph.storage.sqlite import EvidenceStore
+
+DEFAULT_SYSTEMS = ["A", "B", "C", "E"]
+GRAPH_SYSTEMS = {"D", "F"}
+NULL_PHRASE = "Insufficient information."
+
+
+@dataclass
+class QueryResult:
+    run_id: str
+    query_id: str
+    system: str
+    query_type: str
+    correct: int
+    recall_at_5: float
+    precision_at_5: float
+    mrr: float
+    multi_source: float | None
+    citation_precision: float | None
+    abstained: int
+    is_null: int
+    answer: str
+    status: str
+    gold_documents: list[str]
+    retrieved_documents: list[str]
+    latency_ms: float
+    cost_usd: float
+    context_hash: str
+
+
+def load_config(path: str | Path) -> dict[str, Any]:
+    return yaml.safe_load(Path(path).read_text())
+
+
+def config_hash(path: str | Path) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16]
+
+
+def git_sha() -> str | None:
+    try:
+        return subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def build_retrievers(
+    systems: list[str],
+    *,
+    records: list,
+    embedder: Any,
+    cfg: dict[str, Any],
+    gateway: Any = None,
+    source_map: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    publishers = {r.publisher for r in records if r.publisher}
+    retrievers: dict[str, Any] = {}
+    bm25 = BM25Retriever(records) if "A" in systems else None
+    vector = VectorRetriever(records, embedder) if {"B", "C", "E", "F"} & set(systems) else None
+    if "A" in systems:
+        retrievers["A"] = bm25
+    if "B" in systems:
+        retrievers["B"] = vector
+    if "C" in systems:
+        retrievers["C"] = MetadataVectorRetriever(records, embedder, publishers=publishers)
+    if "D" in systems:
+        if gateway is None:
+            raise RuntimeError("System D needs a graph; run `make build-graph` first.")
+        retrievers["D"] = GraphRetriever(
+            gateway, records, source_map=source_map, depth=cfg.get("bfs_depth", 2)
+        )
+    if "E" in systems:
+        retrievers["E"] = FusionRetriever("E", [bm25, vector], k=cfg.get("rrf_k", 60))
+    if "F" in systems:
+        if gateway is None:
+            raise RuntimeError("System F needs a graph; run `make build-graph` first.")
+        d = GraphRetriever(gateway, records, source_map=source_map, depth=cfg.get("bfs_depth", 2))
+        retrievers["F"] = FusionRetriever("F", [vector, d], k=cfg.get("rrf_k", 60), key=by_document)
+    return retrievers
+
+
+async def _run_one(
+    *,
+    run_id: str,
+    query_id: str,
+    question: dict[str, Any],
+    system: str,
+    retriever: Any,
+    answerer: Answerer,
+    gate: AnswerabilityGate,
+    cfg: dict[str, Any],
+    by_url: dict[str, Any],
+    known_document_ids: set[str],
+    origin_map: dict[str, str],
+) -> QueryResult:
+    query = question["query"]
+    gold_answer = question.get("answer")
+    query_type = question.get("question_type", "unknown")
+    is_null = is_null_question(question)
+    gold_docs = gold_document_ids(question, by_url)
+
+    request = RetrievalRequest(query=query, query_id=query_id, top_k=cfg.get("top_k", 20))
+    started = time.perf_counter()
+    candidates = await retriever.retrieve(request)
+    packed = pack_candidates(
+        candidates,
+        budget_tokens=cfg.get("context_budget_tokens", 4000),
+        include_header=cfg.get("passage_header", True),
+        origin_by_document=origin_map,
+    )
+    answer = answerer.answer(query, packed, system_id=system)
+    report = gate.evaluate(query, packed)
+
+    status = answer.status
+    if report.insufficient and status == "supported":
+        status = "insufficient"
+    latency_ms = (time.perf_counter() - started) * 1000.0
+
+    passages_by_doc: dict[str, list[str]] = {}
+    for p in packed.passages:
+        passages_by_doc.setdefault(p.document_id, []).append(p.text)
+    verified = verify_claims(
+        answer.claims,
+        passages_by_doc=passages_by_doc,
+        known_document_ids=known_document_ids,
+        prior_status=status,
+    )
+    citation_precision = (
+        len(verified.ok_claims) / len(answer.claims) if answer.claims else None
+    )
+
+    abstained = status == "insufficient"
+    pred = NULL_PHRASE if (abstained or not answer.answer) else answer.answer
+    correct = int(answer_correct(pred, gold_answer) if gold_answer is not None else False)
+
+    metrics = evidence_metrics(packed.document_ids, gold_docs, k=5)
+
+    return QueryResult(
+        run_id=run_id,
+        query_id=query_id,
+        system=system,
+        query_type=query_type,
+        correct=correct,
+        recall_at_5=metrics.recall_at_k,
+        precision_at_5=metrics.precision_at_k,
+        mrr=metrics.mrr,
+        multi_source=metrics.multi_source_coverage,
+        citation_precision=citation_precision,
+        abstained=int(abstained),
+        is_null=int(is_null),
+        answer=answer.answer,
+        status=status,
+        gold_documents=gold_docs,
+        retrieved_documents=packed.document_ids,
+        latency_ms=latency_ms,
+        cost_usd=answer.cost_usd,
+        context_hash=answer_context_hash(packed.context_text),
+    )
+
+
+def answer_context_hash(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def _clean(values: list[Any]) -> list[float]:
+    out: list[float] = []
+    for v in values:
+        if v is None:
+            continue
+        f = float(v)
+        if not math.isnan(f):
+            out.append(f)
+    return out
+
+
+def _mean_ci(values: list[Any]) -> tuple[float, float, float]:
+    cleaned = _clean(values)
+    if not cleaned:
+        return (float("nan"), float("nan"), float("nan"))
+    lo, hi = bootstrap_ci(cleaned)
+    return (sum(cleaned) / len(cleaned), lo, hi)
+
+
+def _agg(rows: list[QueryResult]) -> dict[str, Any]:
+    non_null = [r for r in rows if not r.is_null]
+    null_rows = [r for r in rows if r.is_null]
+    latencies = [r.latency_ms for r in rows]
+    tp = sum(1 for r in rows if r.abstained and r.is_null)
+    fp = sum(1 for r in rows if r.abstained and not r.is_null)
+    return {
+        "n": len(rows),
+        "accuracy": _mean_ci([r.correct for r in rows]),
+        "recall_at_5": _mean_ci([r.recall_at_5 for r in non_null]),
+        "precision_at_5": _mean_ci([r.precision_at_5 for r in non_null]),
+        "mrr": _mean_ci([r.mrr for r in non_null]),
+        "multi_source": _mean_ci([r.multi_source for r in rows if r.multi_source is not None]),
+        "citation_precision": _mean_ci([r.citation_precision for r in rows]),
+        "null_recall": (tp / len(null_rows)) if null_rows else float("nan"),
+        "null_precision": (tp / (tp + fp)) if (tp + fp) else float("nan"),
+        "latency_p50": statistics.median(latencies) if latencies else float("nan"),
+        "latency_p95": float(np.percentile(latencies, 95)) if latencies else float("nan"),
+        "cost_mean": (sum(r.cost_usd for r in rows) / len(rows)) if rows else float("nan"),
+    }
+
+
+def _macro_overall(system: str, by_type: dict[str, dict[str, dict]], pooled: dict[str, Any]) -> dict[str, Any]:
+    out = dict(pooled)
+    for key, _ in METRIC_COLUMNS:
+        if key == "multi_source":
+            continue
+        means = [by_type[t][system][key][0] for t in by_type if system in by_type[t]]
+        means = [m for m in means if not math.isnan(m)]
+        if means:
+            out[key] = (sum(means) / len(means), pooled[key][1], pooled[key][2])
+    return out
+
+
+async def run(
+    config_path: str = "eval.yaml",
+    *,
+    split: str = "dev",
+    systems: list[str] | None = None,
+    limit: int | None = None,
+    output_dir: str | None = None,
+    reindex: bool = False,
+) -> dict[str, Any]:
+    cfg = load_config(config_path)
+    paths = cfg.get("paths", {})
+    systems = systems or cfg.get("systems", DEFAULT_SYSTEMS)
+
+    corpus = load_corpus(paths["multihop_corpus"])
+    questions = load_qa(paths["multihop_qa"])
+    by_url = corpus_by_url(corpus)
+
+    splits_path = cfg.get("splits", {}).get("path", "eval/data/splits.json")
+    if not Path(splits_path).exists():
+        splits = build_splits(
+            questions,
+            seed=cfg.get("seed", 42),
+            dev_per_type=cfg.get("splits", {}).get("dev_per_type", 25),
+            test_per_type=cfg.get("splits", {}).get("test_per_type", 100),
+        )
+        write_splits(splits_path, splits)
+    else:
+        splits = load_splits(splits_path)
+    selected = select_split(questions, splits, split, limit=limit)
+
+    store = EvidenceStore(paths["sqlite"])
+    if reindex or not store.iter_passage_rows():
+        register_corpus(
+            store,
+            corpus,
+            chunk_size=cfg.get("chunk_size", 512),
+            overlap=cfg.get("chunk_overlap", 64),
+        )
+    records = load_records(store, corpus="bench")
+    known_document_ids = {r.document_id for r in records}
+    origin_map = store.origin_by_document(corpus="bench")
+
+    cache = DiskCache(paths.get("llm_cache", "data/cache/llm"))
+    answerer = Answerer(
+        cache,
+        model=cfg.get("answer", {}).get("model", "gpt-4o-mini"),
+        prompt_version=cfg.get("answer", {}).get("prompt_version", "answer-v1"),
+    )
+    embedder = default_embedder(cache, model=cfg.get("embedding", {}).get("model", "text-embedding-3-small"))
+    gate = AnswerabilityGate(
+        enabled=cfg.get("answerability_enabled", True),
+        max_missing=cfg.get("answerability_max_missing", 2),
+    )
+
+    run_id = f"{datetime.now(UTC):%Y%m%dT%H%M%S}-{split}"
+    gateway: GraphGateway | None = None
+    source_map: dict[str, str] | None = None
+    if GRAPH_SYSTEMS & set(systems):
+        gateway = GraphGateway.from_eval_yaml(config_path)
+        await gateway.__aenter__()
+        map_file = source_map_path(cfg)
+        if not map_file.exists():
+            raise RuntimeError(f"graph systems need {map_file}; run `make build-graph` first")
+        source_map = json.loads(map_file.read_text())
+
+    try:
+        retrievers = build_retrievers(
+            systems,
+            records=records,
+            embedder=embedder,
+            cfg=cfg,
+            gateway=gateway,
+            source_map=source_map,
+        )
+        rows: list[QueryResult] = []
+        for query_id, question in selected:
+            for system in systems:
+                rows.append(
+                    await _run_one(
+                        run_id=run_id,
+                        query_id=query_id,
+                        question=question,
+                        system=system,
+                        retriever=retrievers[system],
+                        answerer=answerer,
+                        gate=gate,
+                        cfg=cfg,
+                        by_url=by_url,
+                        known_document_ids=known_document_ids,
+                        origin_map=origin_map,
+                    )
+                )
+    finally:
+        if gateway is not None:
+            await gateway.__aexit__(None, None, None)
+
+    by_type: dict[str, dict[str, dict]] = {}
+    for qtype in sorted({r.query_type for r in rows}):
+        by_type[qtype] = {
+            system: _agg([r for r in rows if r.system == system and r.query_type == qtype])
+            for system in systems
+        }
+    overall = {
+        system: _macro_overall(system, by_type, _agg([r for r in rows if r.system == system]))
+        for system in systems
+    }
+
+    meta = {
+        "run_id": run_id,
+        "split": split,
+        "systems": systems,
+        "n_questions": len(selected),
+        "model": answerer.model,
+        "embedder": getattr(embedder, "name", "?"),
+        "config_hash": config_hash(config_path),
+        "git_sha": git_sha(),
+        "created_at": datetime.now(UTC).isoformat(timespec="seconds"),
+    }
+    data = {"meta": meta, "overall": overall, "by_type": by_type}
+
+    out_root = Path(output_dir or paths.get("results", "results"))
+    run_dir = out_root / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    with (run_dir / "results.jsonl").open("w") as handle:
+        for row in rows:
+            handle.write(json.dumps(asdict(row)) + "\n")
+    (run_dir / "report.md").write_text(render_report(data))
+    _persist_sqlite(store, meta, rows)
+    store.close()
+    return {"run_id": run_id, "run_dir": str(run_dir), "meta": meta, "overall": overall}
+
+
+def _persist_sqlite(store: EvidenceStore, meta: dict[str, Any], rows: list[QueryResult]) -> None:
+    store.execute(
+        "INSERT OR REPLACE INTO eval_runs(run_id, git_sha, config_hash, split, started_at) VALUES (?,?,?,?,?)",
+        (meta["run_id"], meta["git_sha"], meta["config_hash"], meta["split"], meta["created_at"]),
+    )
+    for row in rows:
+        store.execute(
+            "INSERT OR REPLACE INTO eval_results"
+            "(run_id, query_id, system, retrieved_json, context_hash, answer, correct, latency_ms, cost_usd)"
+            " VALUES (?,?,?,?,?,?,?,?,?)",
+            (
+                row.run_id,
+                row.query_id,
+                row.system,
+                json.dumps(row.retrieved_documents),
+                row.context_hash,
+                row.answer,
+                row.correct,
+                row.latency_ms,
+                row.cost_usd,
+            ),
+        )
+    store.commit()
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(prog="casegraph.evaluation.runner")
+    parser.add_argument("--config", default="eval.yaml")
+    parser.add_argument("--split", default="dev", choices=["dev", "test", "fast"])
+    parser.add_argument("--systems", default=None, help="comma-separated, e.g. A,B,C,E")
+    parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument("--output", default=None)
+    parser.add_argument("--reindex", action="store_true")
+    args = parser.parse_args(argv)
+
+    systems = args.systems.split(",") if args.systems else None
+    result = asyncio.run(
+        run(
+            args.config,
+            split=args.split,
+            systems=systems,
+            limit=args.limit,
+            output_dir=args.output,
+            reindex=args.reindex,
+        )
+    )
+    print(f"run {result['run_id']} -> {result['run_dir']}")
+
+
+if __name__ == "__main__":
+    main()

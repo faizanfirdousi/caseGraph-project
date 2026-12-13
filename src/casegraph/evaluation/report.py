@@ -1,0 +1,96 @@
+"""Markdown report generation for a frozen eval run (§8.8, §9.2 Results page)."""
+
+from __future__ import annotations
+
+import math
+
+METRIC_COLUMNS = [
+    ("accuracy", "Acc"),
+    ("recall_at_5", "Recall@5"),
+    ("precision_at_5", "Prec@5"),
+    ("mrr", "MRR"),
+    ("multi_source", "Multi-src"),
+    ("citation_precision", "Cit.Prec"),
+]
+
+
+def _nan(value: float) -> bool:
+    return math.isnan(value)
+
+
+def _fmt_ci(metric: tuple[float, float, float] | None) -> str:
+    if not metric:
+        return "—"
+    value, lo, hi = metric
+    if _nan(value):
+        return "—"
+    return f"{value:.3f} [{lo:.3f}, {hi:.3f}]"
+
+
+def _fmt_scalar(value: float, digits: int = 3) -> str:
+    if value is None or _nan(value):
+        return "—"
+    return f"{value:.{digits}f}"
+
+
+def _table(systems: list[str], aggregates: dict[str, dict]) -> list[str]:
+    header = "| System | " + " | ".join(label for _, label in METRIC_COLUMNS) + " | Null-R | Null-P |"
+    sep = "| --- | " + " | ".join("---" for _ in METRIC_COLUMNS) + " | --- | --- |"
+    lines = [header, sep]
+    for system in systems:
+        agg = aggregates.get(system)
+        if agg is None:
+            continue
+        cells = [_fmt_ci(agg.get(key)) for key, _ in METRIC_COLUMNS]
+        cells.append(_fmt_scalar(agg.get("null_recall")))
+        cells.append(_fmt_scalar(agg.get("null_precision")))
+        lines.append(f"| {system} | " + " | ".join(cells) + " |")
+    return lines
+
+
+def render_report(data: dict) -> str:
+    meta = data["meta"]
+    systems = meta["systems"]
+    lines: list[str] = []
+    lines.append(f"# CaseGraph evaluation report — split `{meta['split']}`")
+    lines.append("")
+    lines.append(f"- Run: `{meta['run_id']}`  ·  created {meta['created_at']}")
+    lines.append(f"- Systems: {', '.join(systems)}  ·  questions: {meta['n_questions']}")
+    lines.append(f"- Answer model: `{meta['model']}`  ·  embedder: `{meta['embedder']}`")
+    lines.append(f"- Config hash: `{meta['config_hash']}`  ·  git: `{meta.get('git_sha') or 'n/a'}`")
+    lines.append("")
+    lines.append(
+        "> Split is **self-defined** and stratified (MultiHop-RAG has no official split; Gate 0). "
+        "Per-type samples are small, so per-type numbers are indicative, not conclusive. "
+        "Null precision/recall count abstention as positive."
+    )
+    lines.append("")
+
+    lines.append("## Overall (macro-average across the four query types)")
+    lines.append("")
+    lines.append("Values are the mean of the four per-type means; the 95% interval is a pooled bootstrap")
+    lines.append("over per-question values and is shown for reference.")
+    lines.append("")
+    lines.extend(_table(systems, data["overall"]))
+    lines.append("")
+
+    for qtype, aggregates in data["by_type"].items():
+        lines.append(f"## Type: `{qtype}`")
+        lines.append("")
+        lines.extend(_table(systems, aggregates))
+        lines.append("")
+
+    lines.append("## Latency and cost")
+    lines.append("")
+    lines.append("| System | p50 ms | p95 ms | cost/query (USD) |")
+    lines.append("| --- | --- | --- | --- |")
+    for system in systems:
+        agg = data["overall"].get(system)
+        if agg is None:
+            continue
+        lines.append(
+            f"| {system} | {_fmt_scalar(agg.get('latency_p50'), 1)} | "
+            f"{_fmt_scalar(agg.get('latency_p95'), 1)} | {_fmt_scalar(agg.get('cost_mean'), 5)} |"
+        )
+    lines.append("")
+    return "\n".join(lines) + "\n"

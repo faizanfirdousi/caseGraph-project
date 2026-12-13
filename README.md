@@ -1,0 +1,49 @@
+# CaseGraph
+
+Evidence-intelligence system: ingest news, keep every statement tied to its source passage, track three clocks (event / published / known), and answer multi-hop questions with mechanically checked citations.
+
+**Primary artifact:** `make eval` — six retrieval systems, one answer model, MultiHop-RAG, per-type results with bootstrap CIs.
+
+## Status
+
+Gate 0 complete. See [`docs/gate0.md`](docs/gate0.md).
+
+- Backend for reported numbers: **HydraDB 0.5.0** via Docker (`make hydradb-up`)
+- Dev fallback: KuzuStore
+- MultiHop-RAG: 609 articles, 2556 questions; **self-defined** stratified split in `eval/data/splits.json` (no upstream official split)
+- L1 (SQLite WAL) corpus registration and L2 (SelfGraph) graph build are wired: `make ingest` → `make build-graph`
+- Systems A/B/C/E run offline (hashing embedder + extractive answerer); **D/F need the graph** (`make graph` first)
+- Full-corpus L2 builds are **superlinear** on both backends (SelfGraph scans an unindexed entity-key table per insert). The dev graph is therefore built on Kuzu (`CASEGRAPH_BACKEND=kuzu`, ~6 min, 8 GB pool); a full HydraDB build is a long one-time step for the reported run. See [`docs/gate0.md`](docs/gate0.md).
+
+## Quick start
+
+```bash
+python -m venv .venv && source .venv/bin/activate
+pip install -e ".[dev]"
+make hydradb-up
+make gate0          # platform probe → data/gate0/
+make ingest         # register the benchmark corpus into L1 (idempotent)
+make build-graph    # insert corpus into the L2 graph; writes the source-map
+make test
+make eval-fast      # all six systems; A/B/C/E also run without a graph
+# later: make eval SPLIT=dev
+```
+
+`make build-graph` writes `data/graphs/source_map.json` (SelfGraph `source_version` →
+CaseGraph `version_id`). Systems D/F read it to resolve graph evidence back to
+documents; run it before any eval that includes D or F.
+
+HydraDB token default: `local-development-token-32-bytes` (or set `HYDRADB_TOKEN`).
+
+## Layout
+
+```
+src/casegraph/   ingestion | graph | retrieval | reasoning | evaluation | storage | api
+app/             Streamlit demo (P2)
+eval/data/       splits.json
+docs/gate0.md    verified vs assumed SelfGraph/HydraDB facts
+```
+
+## Spec
+
+See `CaseGraph Architecture and Project Specification.md`.

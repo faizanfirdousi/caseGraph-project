@@ -1,0 +1,28 @@
+{
+  "ok": true,
+  "backend": "hydradb",
+  "out": "/home/faizan/projects/caseGraph/data/gate0/probe_hydradb.json",
+  "errors": []
+}
+idempotent_entities True
+idempotent_relations True
+known_at_write False ValidationError: unknown option 'known_at' for insert.text
+certify {'method_exists': True, 'result': {'id': 'relation:2115568e3f8289f4c7ea35b1', 'certified_by': 'gate0', 'certified_at': '2026-12-13T05:25:45.572479+00:00'}}
+as_of False -> True
+known_at_read False -> True
+throughput_serial_mean_ms 103.0
+projected_609_conc4_min 1.0
+{
+  "ok": true,
+  "backend": "kuzu",
+  "out": "/home/faizan/projects/caseGraph/data/gate0/probe_kuzu.json",
+  "errors": []
+}
+idempotent_entities True
+idempotent_relations True
+known_at_write False ValidationError: unknown option 'known_at' for insert.text
+certify {'method_exists': True, 'result': {'id': 'relation:2115568e3f8289f4c7ea35b1', 'certified_by': 'gate0', 'certified_at': '2026-12-13T05:26:04.737516+00:00'}}
+as_of False -> True
+known_at_read False -> True
+throughput_serial_mean_ms 59.6
+projected_609_conc4_min 0.8
