@@ -22,7 +22,7 @@
 
 ## 2. Exact Phase-by-Phase Deltas
 
-### Phase 1: Workspaces (Current Phase)
+### Phase 1: Workspaces (Done)
 - **Migrations (`src/casegraph/storage/migrations/`):** Add lightweight numbered SQL migration runner (`schema_version` table + `migrations/registry/0001_workspaces.sql` and `migrations/workspace/0001_initial.sql`). Keep `EvidenceStore` backward-compatible for existing callers/tests.
 - **Registry & Manager (`src/casegraph/workspaces/`):**
   - `registry.sqlite` (`workspaces` table with opaque `workspace_id`, validated `slug`, `status`, `storage_dir`, `db_filename`, `graph_filename`, `spend_cap_usd`, `spent_usd`).
@@ -32,10 +32,24 @@
 - **UI (`app/static/index.html`):** Header workspace dropdown (hiding archived/deleted), "New case" modal, Archive & Export buttons, URL hash persistence (`#ws=<id>`), dynamic notice banner, all tabs scoped to active workspace.
 - **Tests:** `tests/test_workspaces.py` (migration safety, isolation/no cross-workspace leaks, LRU eviction & reload, slug/path-traversal rejection, archive/soft-delete with `?confirm=<slug>`, export ZIP, legacy alias routes).
 
-### Phase 2: Background Ingestion Jobs
-- **Schema:** Workspace SQL migration `0002_jobs.sql` adding `jobs` and `job_items`.
-- **Worker & API:** Single in-process DB-polling worker thread (serial graph writes, semaphore-bounded LLM extraction), `POST /workspaces/{id}/ingest` (JSON or multipart `.txt`/`.md`/`.json` -> `202 {job_id}`), `GET /workspaces/{id}/jobs/{job_id}`, `cancel`, `retry` (failed items only), startup crash recovery (`running` -> `failed: interrupted`).
-- **UI & Tests:** "Add articles" modal + 1.5s progress polling + error display + tab auto-refresh; async/idempotency/retry/cancel/recovery tests with fake LLM.
+### Phase 2: Background Ingestion Jobs (Current Phase — Part A)
+
+#### Step 0 Audit Findings (Live Extraction & Bootstrap Generality)
+Audited `src/casegraph/ingestion/extract.py`, `src/casegraph/reasoning/discrepancy.py`, `src/casegraph/api/main.py`, and `app/static/index.html` for Port Meridian hard-coding:
+1. **Live extraction works on arbitrary text**, not only `seed_extractions.json` (`extract_document` calls `JSONLLMClient.complete_json` and `parse_and_validate_extraction` dynamically). Five Port Meridian / demo assumptions were found and will be fixed in Part A:
+   - `EXTRACT_SYSTEM_PROMPT` contained Port Meridian examples (`Gantry Crane 4`, `Port Meridian`, `damaged_containers_count`, `14:containers`, `12:berths`); replaced with domain-neutral examples (`North Bridge`, `Acme Transit`, `casualty_count`, `12:units`).
+   - `_NUM_RE` in `normalize_slot_value` matched only a fixed list of units (`containers|knots|...`); generalized to normalize any trailing alphanumeric/% unit token across domains.
+   - `ingest_incident_manifest` assumed a `manifest.json` with `batches` and `canonical_url`; refactored into `ingest_batch(store, gateway, articles, known_at, ...)` supporting arbitrary article lists and deterministic `urn:casegraph:article:<sha256>` fallback URLs when `canonical_url` is omitted. Both startup `bootstrap_manager`/`bootstrap_workspace` and the job worker call `ingest_batch`.
+   - `detect_and_store_discrepancies` did not cache `compatible` verdicts by claim pair, risking repeat LLM calls across batches; added claim-pair caching in SQLite `llm_cache`.
+   - `app/static/index.html` showed Port Meridian default question/example buttons for every workspace; scoped them to `fictional` workspaces only.
+
+#### Part A Deltas
+- **Schema (`0002_jobs.sql` / `0002_pending_jobs.sql`):**
+  - Registry: `pending_jobs(workspace_id, job_id, created_at)` index so the worker never opens idle workspaces.
+  - Workspace: `ALTER TABLE documents ADD COLUMN author TEXT;`, `jobs`, and `job_items`.
+- **Worker & Ingestion:** Single background worker thread polling `pending_jobs`, dispatching claimed jobs onto the API event loop (`run_coroutine_threadsafe`) so `WorkspaceManager.lease` and `handle.graph_lock` share the loop cleanly; semaphore-bounded concurrent LLM extraction (`CASEGRAPH_EXTRACT_CONCURRENCY=6`); serial Kuzu graph writes; startup crash recovery (`running` -> `failed: interrupted`); `max_llm_calls` (`budget_exceeded`) and `spend_cap_usd` guards.
+- **API & Guard:** `CASEGRAPH_INGEST_ENABLED` (default `false`; returns `403` when false); `POST .../ingest/preview`, `POST .../ingest` (JSON + multipart `.txt/.md/.json/.html`, caps 50 articles / 200 KB body / 5 MB upload, required ISO `published_at`), `GET .../jobs`, `GET .../jobs/{job_id}`, `POST .../jobs/{job_id}/cancel`, `POST .../jobs/{job_id}/retry`, `GET .../documents`, `POST /workspaces/sample`.
+- **UI:** Empty-state CTA, "Add articles" modal (Paste + Upload tabs, preview/estimate step, 1.5s job polling bar, per-item errors, cancel/retry, auto-refresh), **Documents** tab, and **Load sample case** button.
 
 ### Phase 3: Entity Alias Review
 - **Schema & Code:** Migration `0003_aliases.sql` (`candidate_aliases`, `entity_aliases`), `rapidfuzz` (pinned) candidate scoring within same `entity_type`, reversible `resolve_entity(id)` across `discrepancy.py` & `snapshot.py`, `CANDIDATE_ALIAS` relation via `GraphGateway`, `rediscrepancy` job trigger.

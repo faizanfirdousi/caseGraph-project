@@ -23,3 +23,20 @@ Recorded whenever an implementation detail has multiple valid approaches.
 - **Decision:** Re-home all reasoning routes under `/workspaces/{workspace_id}/...`, keep unprefixed routes (`/ask`, `/snapshots`, `/diff`, `/discrepancies`, `/discrepancies/{id}/reviews`, `/documents/{version_id}`) as aliases to the active default workspace, reject any access to `deleted` workspaces (`404`), and reject mutating operations (`PATCH`, `POST .../reviews`) on `archived` workspaces (`409`) while keeping reads/export allowed.
 - **Alternatives:** Blocking reads on archived workspaces.
 - **Why:** Analysts frequently need to read or export archived cases without accidentally adding new mutations to them.
+
+---
+
+## P2-D1: Worker Thread Dispatching onto Main Asyncio Loop + `pending_jobs` Registry Index
+- **Decision:** Keep one daemon `threading.Thread` polling `registry.sqlite`'s `pending_jobs` table every ~0.25s, and submit claimed jobs to the API's running asyncio event loop via `asyncio.run_coroutine_threadsafe(..., main_loop)`.
+- **Alternatives:** Creating a separate event loop inside the worker thread, or scanning every workspace SQLite file on disk.
+- **Why:** `WorkspaceManager` and `WorkspaceHandle` use `asyncio.Lock` + Kuzu connections bound to the FastAPI event loop; dispatching onto that loop avoids cross-loop lock errors while concurrent `asyncio.to_thread` LLM extraction keeps HTTP routes responsive. Polling `pending_jobs` in the registry avoids opening idle workspaces.
+
+## P2-D2: Claim-Pair Adjudication Caching in `llm_cache`
+- **Decision:** Cache discrepancy adjudication verdicts in `llm_cache` (via SQLite `llm_cache` table) keyed by `adjudicate-v1 | min(ck_a, ck_b) | max(ck_a, ck_b) | model`.
+- **Alternatives:** Storing `compatible` pairs in `discrepancies` or re-calling the LLM on every batch.
+- **Why:** Keeps `discrepancies` limited to actionable non-compatible conflicts while guaranteeing repeat batches never re-pay LLM adjudication for already-evaluated compatible pairs.
+
+## P2-D3: `CASEGRAPH_INGEST_ENABLED` Default `false`
+- **Decision:** Gate all ingest/job-mutating routes behind `CASEGRAPH_INGEST_ENABLED` (default `false` -> HTTP `403`).
+- **Alternatives:** Defaulting `true`.
+- **Why:** Prevents accidental or unauthorized credit burn on public deployments; local development sets `CASEGRAPH_INGEST_ENABLED=true`.
