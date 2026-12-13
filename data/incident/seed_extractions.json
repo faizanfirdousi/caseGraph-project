@@ -1,0 +1,764 @@
+{
+  "https://fictional.example.invalid/meridian-port/authority-bulletin-01": {
+    "entities": [
+      {
+        "type": "Event",
+        "name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse"
+      },
+      {
+        "type": "Location",
+        "name": "Port Meridian"
+      },
+      {
+        "type": "Organization",
+        "name": "Meridian Port Authority"
+      },
+      {
+        "type": "Organization",
+        "name": "Harbour Police"
+      }
+    ],
+    "relations": [
+      {
+        "subject_type": "Event",
+        "subject_name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse",
+        "predicate": "ABOUT_EVENT",
+        "object_type": "Location",
+        "object_name": "Port Meridian",
+        "event_time": "2026-11-04T06:15:00Z",
+        "quote": "Gantry Crane 4 collapsed at Berth 7 of Port Meridian during overnight unloading."
+      },
+      {
+        "subject_type": "Organization",
+        "subject_name": "Meridian Port Authority",
+        "predicate": "ANNOUNCED",
+        "object_type": "Event",
+        "object_name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse",
+        "event_time": null,
+        "quote": "The Meridian Port Authority reported that 14 shipping containers were damaged and estimated initial structural damages at $4.2 million."
+      },
+      {
+        "subject_type": "Organization",
+        "subject_name": "Harbour Police",
+        "predicate": "ANNOUNCED",
+        "object_type": "Event",
+        "object_name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse",
+        "event_time": null,
+        "quote": "Harbour Police stated that preliminary inspection pointed to a mechanical winch brake failure and confirmed that no hazardous cargo was aboard the berth."
+      }
+    ],
+    "claims": [
+      {
+        "subject_type": "Event",
+        "subject_name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse",
+        "predicate": "damaged_containers_count",
+        "slot_type": "numeric",
+        "value_raw": "14 shipping containers",
+        "value_norm": "14:containers",
+        "attributed_to": "Meridian Port Authority",
+        "quote": "The Meridian Port Authority reported that 14 shipping containers were damaged.",
+        "event_time": "2026-11-04T06:15:00Z",
+        "time_precision": "exact",
+        "confidence": 0.9
+      },
+      {
+        "subject_type": "Event",
+        "subject_name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse",
+        "predicate": "estimated_loss",
+        "slot_type": "numeric",
+        "value_raw": "$4.2 million",
+        "value_norm": "usd:4200000",
+        "attributed_to": "Meridian Port Authority",
+        "quote": "estimated initial structural damages at $4.2 million.",
+        "event_time": "2026-11-04T06:15:00Z",
+        "time_precision": "exact",
+        "confidence": 0.9
+      },
+      {
+        "subject_type": "Event",
+        "subject_name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse",
+        "predicate": "reported_cause",
+        "slot_type": "attribution",
+        "value_raw": "mechanical winch brake failure",
+        "value_norm": "mechanical winch brake failure",
+        "attributed_to": "Harbour Police",
+        "quote": "Harbour Police stated that preliminary inspection pointed to a mechanical winch brake failure.",
+        "event_time": "2026-11-04T06:15:00Z",
+        "time_precision": "exact",
+        "confidence": 0.9
+      },
+      {
+        "subject_type": "Event",
+        "subject_name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse",
+        "predicate": "hazardous_cargo_status",
+        "slot_type": "attribution",
+        "value_raw": "no hazardous cargo was aboard the berth",
+        "value_norm": "no hazardous cargo",
+        "attributed_to": "Harbour Police",
+        "quote": "Harbour Police confirmed that no hazardous cargo was aboard the berth.",
+        "event_time": "2026-11-04T06:15:00Z",
+        "time_precision": "exact",
+        "confidence": 0.9
+      }
+    ]
+  },
+  "https://fictional.example.invalid/wire/meridian-crane-origin": {
+    "entities": [
+      {
+        "type": "Event",
+        "name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse"
+      },
+      {
+        "type": "Location",
+        "name": "Port Meridian"
+      },
+      {
+        "type": "Location",
+        "name": "Berth 7"
+      },
+      {
+        "type": "Location",
+        "name": "Quay East"
+      }
+    ],
+    "relations": [
+      {
+        "subject_type": "Event",
+        "subject_name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse",
+        "predicate": "ABOUT_EVENT",
+        "object_type": "Location",
+        "object_name": "Port Meridian",
+        "event_time": "2026-11-04T09:00:00Z",
+        "quote": "Gantry Crane 4 collapsed at Berth 7 in Port Meridian on the morning of November 4, 2026"
+      },
+      {
+        "subject_type": "Event",
+        "subject_name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse",
+        "predicate": "ABOUT_EVENT",
+        "object_type": "Location",
+        "object_name": "Berth 7",
+        "event_time": "2026-11-04T09:00:00Z",
+        "quote": "Gantry Crane 4 collapsed at Berth 7 in Port Meridian on the morning of November 4, 2026"
+      },
+      {
+        "subject_type": "Event",
+        "subject_name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse",
+        "predicate": "ABOUT_EVENT",
+        "object_type": "Location",
+        "object_name": "Quay East",
+        "event_time": "2026-11-04T09:00:00Z",
+        "quote": "damaging cargo stacks near Quay East"
+      }
+    ],
+    "claims": [
+      {
+        "subject_type": "Event",
+        "subject_name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse",
+        "predicate": "damaged_containers_count",
+        "slot_type": "numeric",
+        "value_raw": "cargo stacks",
+        "value_norm": "0:containers",
+        "attributed_to": null,
+        "quote": "damaging cargo stacks near Quay East",
+        "event_time": "2026-11-04T09:00:00Z",
+        "time_precision": "exact",
+        "confidence": 0.9
+      },
+      {
+        "subject_type": "Location",
+        "subject_name": "Port Meridian",
+        "predicate": "berth_capacity",
+        "slot_type": "numeric",
+        "value_raw": "twelve deep-water berths",
+        "value_norm": "12:berths",
+        "attributed_to": null,
+        "quote": "Port Meridian operates twelve deep-water berths",
+        "event_time": null,
+        "time_precision": "unknown",
+        "confidence": 0.9
+      },
+      {
+        "subject_type": "Event",
+        "subject_name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse",
+        "predicate": "collapse_time",
+        "slot_type": "temporal",
+        "value_raw": "November 4, 2026",
+        "value_norm": "2026-11-04T00:00:00Z",
+        "attributed_to": null,
+        "quote": "on the morning of November 4, 2026",
+        "event_time": "2026-11-04T09:00:00Z",
+        "time_precision": "exact",
+        "confidence": 0.9
+      },
+      {
+        "subject_type": "Event",
+        "subject_name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse",
+        "predicate": "reported_cause",
+        "slot_type": "attribution",
+        "value_raw": "collapse",
+        "value_norm": "collapse",
+        "attributed_to": null,
+        "quote": "Gantry Crane 4 collapsed",
+        "event_time": "2026-11-04T09:00:00Z",
+        "time_precision": "exact",
+        "confidence": 0.9
+      }
+    ]
+  },
+  "https://fictional.example.invalid/coastal-daily/meridian-crane-copy": {
+    "entities": [
+      {
+        "type": "Event",
+        "name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse"
+      },
+      {
+        "type": "Location",
+        "name": "Port Meridian"
+      },
+      {
+        "type": "Product",
+        "name": "Gantry Crane 4"
+      },
+      {
+        "type": "Location",
+        "name": "Berth 7"
+      },
+      {
+        "type": "Location",
+        "name": "Quay East"
+      }
+    ],
+    "relations": [
+      {
+        "subject_type": "Event",
+        "subject_name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse",
+        "predicate": "ABOUT_EVENT",
+        "object_type": "Location",
+        "object_name": "Port Meridian",
+        "event_time": "2026-11-04T10:15:00Z",
+        "quote": "Gantry Crane 4 collapsed at Berth 7 in Port Meridian on the morning of November 4, 2026"
+      },
+      {
+        "subject_type": "Event",
+        "subject_name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse",
+        "predicate": "ABOUT_EVENT",
+        "object_type": "Location",
+        "object_name": "Berth 7",
+        "event_time": "2026-11-04T10:15:00Z",
+        "quote": "Gantry Crane 4 collapsed at Berth 7 in Port Meridian"
+      },
+      {
+        "subject_type": "Event",
+        "subject_name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse",
+        "predicate": "ABOUT_EVENT",
+        "object_type": "Location",
+        "object_name": "Quay East",
+        "event_time": "2026-11-04T10:15:00Z",
+        "quote": "damaging cargo stacks near Quay East"
+      }
+    ],
+    "claims": [
+      {
+        "subject_type": "Event",
+        "subject_name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse",
+        "predicate": "damaged_containers_count",
+        "slot_type": "numeric",
+        "value_raw": "cargo stacks",
+        "value_norm": "0:containers",
+        "attributed_to": "Meridian Wire",
+        "quote": "damaging cargo stacks near Quay East",
+        "event_time": "2026-11-04T10:15:00Z",
+        "time_precision": "exact",
+        "confidence": 0.9
+      },
+      {
+        "subject_type": "Event",
+        "subject_name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse",
+        "predicate": "collapse_time",
+        "slot_type": "temporal",
+        "value_raw": "morning of November 4, 2026",
+        "value_norm": "2026-11-04T00:00:00Z",
+        "attributed_to": "Meridian Wire",
+        "quote": "on the morning of November 4, 2026",
+        "event_time": "2026-11-04T10:15:00Z",
+        "time_precision": "exact",
+        "confidence": 0.9
+      },
+      {
+        "subject_type": "Location",
+        "subject_name": "Berth 7",
+        "predicate": "secured_time",
+        "slot_type": "temporal",
+        "value_raw": "08:00 UTC",
+        "value_norm": "2026-11-04T08:00:00Z",
+        "attributed_to": "Emergency crews",
+        "quote": "Emergency crews secured Berth 7 by 08:00 UTC",
+        "event_time": "2026-11-04T10:15:00Z",
+        "time_precision": "exact",
+        "confidence": 0.9
+      }
+    ]
+  },
+  "https://fictional.example.invalid/regional-herald/meridian-crane-copy": {
+    "entities": [
+      {
+        "type": "Event",
+        "name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse"
+      },
+      {
+        "type": "Location",
+        "name": "Port Meridian"
+      },
+      {
+        "type": "Location",
+        "name": "Quay East"
+      },
+      {
+        "type": "Organization",
+        "name": "Meridian Wire"
+      }
+    ],
+    "relations": [
+      {
+        "subject_type": "Event",
+        "subject_name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse",
+        "predicate": "ABOUT_EVENT",
+        "object_type": "Location",
+        "object_name": "Port Meridian",
+        "event_time": "2026-11-04T08:00:00Z",
+        "quote": "Emergency crews secured Berth 7 by 08:00 UTC"
+      },
+      {
+        "subject_type": "Event",
+        "subject_name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse",
+        "predicate": "ABOUT_EVENT",
+        "object_type": "Location",
+        "object_name": "Quay East",
+        "event_time": "2026-11-04T11:10:00Z",
+        "quote": "damaging cargo stacks near Quay East"
+      }
+    ],
+    "claims": [
+      {
+        "subject_type": "Event",
+        "subject_name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse",
+        "predicate": "collapse_time",
+        "slot_type": "temporal",
+        "value_raw": "the morning of November 4, 2026",
+        "value_norm": "2026-11-04T00:00:00Z",
+        "attributed_to": "Meridian Wire",
+        "quote": "Gantry Crane 4 collapsed at Berth 7 in Port Meridian on the morning of November 4, 2026",
+        "event_time": "2026-11-04T11:10:00Z",
+        "time_precision": "exact",
+        "confidence": 0.9
+      },
+      {
+        "subject_type": "Event",
+        "subject_name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse",
+        "predicate": "berth_capacity",
+        "slot_type": "numeric",
+        "value_raw": "twelve deep-water berths",
+        "value_norm": "12:berths",
+        "attributed_to": "null",
+        "quote": "Port Meridian operates twelve deep-water berths",
+        "event_time": "2026-11-04T11:10:00Z",
+        "time_precision": "exact",
+        "confidence": 0.9
+      }
+    ]
+  },
+  "https://fictional.example.invalid/maritime-gazette/union-tally-02": {
+    "entities": [
+      {
+        "type": "Event",
+        "name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse"
+      },
+      {
+        "type": "Organization",
+        "name": "Harbor Logistics Union"
+      },
+      {
+        "type": "Location",
+        "name": "Port Meridian"
+      },
+      {
+        "type": "Product",
+        "name": "shipping containers"
+      }
+    ],
+    "relations": [
+      {
+        "subject_type": "Organization",
+        "subject_name": "Harbor Logistics Union",
+        "predicate": "ABOUT_EVENT",
+        "object_type": "Event",
+        "object_name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse",
+        "event_time": null,
+        "quote": "the Harbor Logistics Union reported that 23 shipping containers were damaged in the Gantry Crane 4 collapse at Port Meridian."
+      }
+    ],
+    "claims": [
+      {
+        "subject_type": "Event",
+        "subject_name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse",
+        "predicate": "damaged_containers_count",
+        "slot_type": "numeric",
+        "value_raw": "23 shipping containers",
+        "value_norm": "23:containers",
+        "attributed_to": "Harbor Logistics Union",
+        "quote": "the Harbor Logistics Union reported that 23 shipping containers were damaged in the Gantry Crane 4 collapse at Port Meridian.",
+        "event_time": null,
+        "time_precision": "unknown",
+        "confidence": 0.9
+      },
+      {
+        "subject_type": "Event",
+        "subject_name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse",
+        "predicate": "collapse_time",
+        "slot_type": "temporal",
+        "value_raw": "2026-11-04T07:40:00Z",
+        "value_norm": "2026-11-04T07:40:00Z",
+        "attributed_to": "Union safety stewards",
+        "quote": "Union safety stewards also logged the collapse timestamp at 2026-11-04T07:40:00Z based on automated gate power-trip sensors.",
+        "event_time": null,
+        "time_precision": "exact",
+        "confidence": 0.9
+      },
+      {
+        "subject_type": "Event",
+        "subject_name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse",
+        "predicate": "estimated_loss",
+        "slot_type": "numeric",
+        "value_raw": "$7.8 million",
+        "value_norm": "usd:7800000",
+        "attributed_to": "Union safety stewards",
+        "quote": "placed early repair estimates at $7.8 million.",
+        "event_time": null,
+        "time_precision": "unknown",
+        "confidence": 0.9
+      }
+    ]
+  },
+  "https://fictional.example.invalid/harbor-chronicle/operator-witness-03": {
+    "entities": [
+      {
+        "type": "Event",
+        "name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse"
+      },
+      {
+        "type": "Location",
+        "name": "Berth 6"
+      },
+      {
+        "type": "Location",
+        "name": "Berth 7"
+      },
+      {
+        "type": "Organization",
+        "name": "Harbor Chronicle"
+      },
+      {
+        "type": "Organization",
+        "name": "Harbour Police"
+      }
+    ],
+    "relations": [
+      {
+        "subject_type": "Event",
+        "subject_name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse",
+        "predicate": "ABOUT_EVENT",
+        "object_type": "Location",
+        "object_name": "Berth 6",
+        "event_time": null,
+        "quote": "An eyewitness crane operator on adjacent Berth 6 told the Harbor Chronicle"
+      },
+      {
+        "subject_type": "Event",
+        "subject_name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse",
+        "predicate": "ABOUT_EVENT",
+        "object_type": "Location",
+        "object_name": "Berth 7",
+        "event_time": null,
+        "quote": "two dockside drums were leaking solvent near the collapsed trolley"
+      },
+      {
+        "subject_type": "Organization",
+        "subject_name": "Harbour Police",
+        "predicate": "RELATED_TO",
+        "object_type": "Event",
+        "object_name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse",
+        "event_time": null,
+        "quote": "contradicting Harbour Police assurances that no hazardous cargo was present"
+      }
+    ],
+    "claims": [
+      {
+        "subject_type": "Event",
+        "subject_name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse",
+        "predicate": "damaged_containers_count",
+        "slot_type": "numeric",
+        "value_raw": "two dockside drums",
+        "value_norm": "2:drums",
+        "attributed_to": "null",
+        "quote": "two dockside drums were leaking solvent near the collapsed trolley",
+        "event_time": null,
+        "time_precision": "unknown",
+        "confidence": 0.9
+      },
+      {
+        "subject_type": "Event",
+        "subject_name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse",
+        "predicate": "hazardous_cargo_status",
+        "slot_type": "attribution",
+        "value_raw": "contradicting Harbour Police assurances that no hazardous cargo was present",
+        "value_norm": "hazardous",
+        "attributed_to": "Harbour Police",
+        "quote": "contradicting Harbour Police assurances that no hazardous cargo was present",
+        "event_time": null,
+        "time_precision": "unknown",
+        "confidence": 0.9
+      },
+      {
+        "subject_type": "Event",
+        "subject_name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse",
+        "predicate": "collapse_time",
+        "slot_type": "temporal",
+        "value_raw": "sudden 55-knot crosswind gusts struck Gantry Crane 4 before the boom gave way",
+        "value_norm": "2026-11-05T10:20:00Z",
+        "attributed_to": "null",
+        "quote": "sudden 55-knot crosswind gusts struck Gantry Crane 4 before the boom gave way",
+        "event_time": "2026-11-05T10:20:00Z",
+        "time_precision": "exact",
+        "confidence": 0.9
+      }
+    ]
+  },
+  "https://fictional.example.invalid/trade-ledger/insurer-corroboration-04": {
+    "entities": [
+      {
+        "type": "Event",
+        "name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse"
+      },
+      {
+        "type": "Organization",
+        "name": "Bluewater Maritime Insurance"
+      },
+      {
+        "type": "Organization",
+        "name": "Capstone Marine Surveyors"
+      },
+      {
+        "type": "Location",
+        "name": "Port Meridian"
+      }
+    ],
+    "relations": [
+      {
+        "subject_type": "Organization",
+        "subject_name": "Bluewater Maritime Insurance",
+        "predicate": "ANNOUNCED",
+        "object_type": "Location",
+        "object_name": "Berth 7",
+        "event_time": null,
+        "quote": "Bluewater Maritime Insurance confirmed that Port Meridian operates twelve deep-water berths and noted that Berth 7 remains closed while investigators examine Gantry Crane 4."
+      },
+      {
+        "subject_type": "Organization",
+        "subject_name": "Bluewater Maritime Insurance",
+        "predicate": "PARTNERED_WITH",
+        "object_type": "Organization",
+        "object_name": "Capstone Marine Surveyors",
+        "event_time": null,
+        "quote": "Bluewater Maritime Insurance appointed Capstone Marine Surveyors to oversee the Berth 7 hull and cargo claim."
+      }
+    ],
+    "claims": [
+      {
+        "subject_type": "Event",
+        "subject_name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse",
+        "predicate": "berth_capacity",
+        "slot_type": "numeric",
+        "value_raw": "twelve deep-water berths",
+        "value_norm": "12:berths",
+        "attributed_to": "Bluewater Maritime Insurance",
+        "quote": "Bluewater Maritime Insurance confirmed that Port Meridian operates twelve deep-water berths",
+        "event_time": null,
+        "time_precision": "unknown",
+        "confidence": 0.9
+      },
+      {
+        "subject_type": "Event",
+        "subject_name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse",
+        "predicate": "closed_berths_count",
+        "slot_type": "numeric",
+        "value_raw": "1",
+        "value_norm": "1:berth",
+        "attributed_to": "Bluewater Maritime Insurance",
+        "quote": "noted that Berth 7 remains closed",
+        "event_time": null,
+        "time_precision": "unknown",
+        "confidence": 0.9
+      }
+    ]
+  },
+  "https://fictional.example.invalid/meridian-port/correction-bulletin-05": {
+    "entities": [
+      {
+        "type": "Event",
+        "name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse"
+      },
+      {
+        "type": "Organization",
+        "name": "Meridian Port Authority"
+      },
+      {
+        "type": "Organization",
+        "name": "Capstone Marine Surveyors"
+      }
+    ],
+    "relations": [
+      {
+        "subject_type": "Organization",
+        "subject_name": "Meridian Port Authority",
+        "predicate": "ANNOUNCED",
+        "object_type": "Event",
+        "object_name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse",
+        "event_time": "2026-11-06T09:30:00Z",
+        "quote": "An earlier Meridian Port Authority bulletin stated that 14 shipping containers were damaged at Berth 7; a verified manifest reconciliation today shows 19 shipping containers were damaged."
+      },
+      {
+        "subject_type": "Organization",
+        "subject_name": "Capstone Marine Surveyors",
+        "predicate": "RELATED_TO",
+        "object_type": "Event",
+        "object_name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse",
+        "event_time": null,
+        "quote": "Structural damages remain under review by Capstone Marine Surveyors."
+      }
+    ],
+    "claims": [
+      {
+        "subject_type": "Event",
+        "subject_name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse",
+        "predicate": "damaged_containers_count",
+        "slot_type": "numeric",
+        "value_raw": "19 shipping containers were damaged",
+        "value_norm": "19:containers",
+        "attributed_to": "Meridian Port Authority",
+        "quote": "a verified manifest reconciliation today shows 19 shipping containers were damaged.",
+        "event_time": "2026-11-06T09:30:00Z",
+        "time_precision": "exact",
+        "confidence": 0.9
+      },
+      {
+        "subject_type": "Event",
+        "subject_name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse",
+        "predicate": "damaged_containers_count",
+        "slot_type": "numeric",
+        "value_raw": "14 shipping containers were damaged",
+        "value_norm": "14:containers",
+        "attributed_to": "Meridian Port Authority",
+        "quote": "An earlier Meridian Port Authority bulletin stated that 14 shipping containers were damaged at Berth 7;",
+        "event_time": "2026-11-06T09:30:00Z",
+        "time_precision": "exact",
+        "confidence": 0.9
+      }
+    ]
+  },
+  "https://fictional.example.invalid/capstone/engineering-note-06": {
+    "entities": [
+      {
+        "type": "Event",
+        "name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse"
+      },
+      {
+        "type": "Organization",
+        "name": "Capstone Marine Surveyors"
+      },
+      {
+        "type": "Organization",
+        "name": "Northstar Rail Engineering"
+      }
+    ],
+    "relations": [
+      {
+        "subject_type": "Organization",
+        "subject_name": "Capstone Marine Surveyors",
+        "predicate": "PARTNERED_WITH",
+        "object_type": "Organization",
+        "object_name": "Northstar Rail Engineering",
+        "event_time": null,
+        "quote": "Capstone Marine Surveyors partnered with Northstar Rail Engineering to test alloy samples from the failed winch assembly."
+      }
+    ],
+    "claims": [
+      {
+        "subject_type": "Event",
+        "subject_name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse",
+        "predicate": "reported_cause",
+        "slot_type": "entity",
+        "value_raw": "sheared tie-down bolts on the seaside rail bogie",
+        "value_norm": "sheared tie-down bolts",
+        "attributed_to": "Capstone Marine Surveyors",
+        "quote": "Capstone Marine Surveyors reported yesterday's inspection of Gantry Crane 4 found sheared tie-down bolts on the seaside rail bogie.",
+        "event_time": "2026-11-05T00:00:00Z",
+        "time_precision": "exact",
+        "confidence": 0.9
+      }
+    ]
+  },
+  "https://fictional.example.invalid/northstar/alloy-dispatch-07": {
+    "entities": [
+      {
+        "type": "Event",
+        "name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse"
+      },
+      {
+        "type": "Organization",
+        "name": "Northstar Rail Engineering"
+      },
+      {
+        "type": "Product",
+        "name": "winch brake"
+      },
+      {
+        "type": "Product",
+        "name": "bogie bolt"
+      },
+      {
+        "type": "Location",
+        "name": "Port Meridian"
+      },
+      {
+        "type": "Product",
+        "name": "Gantry Crane 4"
+      }
+    ],
+    "relations": [
+      {
+        "subject_type": "Organization",
+        "subject_name": "Northstar Rail Engineering",
+        "predicate": "ANNOUNCED",
+        "object_type": "Event",
+        "object_name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse",
+        "event_time": null,
+        "quote": "Northstar Rail Engineering confirmed receipt of winch brake and bogie bolt samples from Gantry Crane 4 at Port Meridian."
+      }
+    ],
+    "claims": [
+      {
+        "subject_type": "Event",
+        "subject_name": "FICTIONAL Port Meridian Gantry Crane #4 Collapse",
+        "predicate": "metallurgical_test_results_time",
+        "slot_type": "temporal",
+        "value_raw": "fourteen days",
+        "value_norm": "2026-11-20T15:00:00Z",
+        "attributed_to": "Northstar Rail Engineering",
+        "quote": "Metallurgical test results are expected in fourteen days.",
+        "event_time": null,
+        "time_precision": "exact",
+        "confidence": 0.9
+      }
+    ]
+  }
+}

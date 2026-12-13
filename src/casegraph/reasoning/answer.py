@@ -14,7 +14,7 @@ import hashlib
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from casegraph.config import VALID_ANSWER_MODES, require_openai_api_key
+from casegraph.config import VALID_ANSWER_MODES, require_api_key
 from casegraph.reasoning.verify import CitedClaim
 from casegraph.retrieval.packer import PackedContext
 from casegraph.storage.cache import DiskCache, cache_key
@@ -93,7 +93,7 @@ class Answerer:
         if mode not in VALID_ANSWER_MODES:
             raise ValueError(f"answer_mode must be one of {sorted(VALID_ANSWER_MODES)}; got {mode!r}")
         if mode == "llm" and completion_fn is None:
-            require_openai_api_key(f"Answerer (mode=llm, model={model})")
+            require_api_key(f"Answerer (mode=llm, model={model})", model=model)
         self.cache = cache
         self.model = model
         self.prompt_version = prompt_version
@@ -161,7 +161,7 @@ class Answerer:
             content = self._completion_fn(messages)
             cost = 0.0
         else:
-            require_openai_api_key(f"Answerer (mode=llm, model={self.model})")
+            require_api_key(f"Answerer (mode=llm, model={self.model})", model=self.model)
             messages = [
                 {"role": "system", "content": PROMPT},
                 {"role": "user", "content": f"{packed.context_text}\n\nQuestion: {question}"},
@@ -170,10 +170,16 @@ class Answerer:
                 model=self.model,
                 messages=messages,
                 temperature=0,
+                max_tokens=1024,
                 response_format={"type": "json_object"},
             )
             content = response.choices[0].message.content
             cost = float(getattr(response, "_hidden_params", {}).get("response_cost", 0.0) or 0.0)
+        if isinstance(content, str):
+            stripped = content.strip()
+            if stripped.startswith("```"):
+                stripped = stripped.strip("`").removeprefix("json").strip()
+            content = stripped
         try:
             data = json.loads(content)
         except (TypeError, ValueError):

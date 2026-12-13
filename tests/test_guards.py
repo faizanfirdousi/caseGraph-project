@@ -12,6 +12,7 @@ from casegraph.config import (
     MissingCredentialsError,
     StubNotAllowedError,
     enforce_stub_policy,
+    require_api_key,
     resolve_modes,
 )
 from casegraph.evaluation.gates import FreezeGateError, verify_test_split_gate
@@ -37,6 +38,10 @@ def test_g1_answerer_and_embedder_refuse_silent_fallback(
 
     with pytest.raises(MissingCredentialsError):
         Answerer(cache, mode="llm")
+
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    with pytest.raises(MissingCredentialsError, match="OPENROUTER_API_KEY"):
+        require_api_key("test", model="openrouter/openai/gpt-4o-mini")
 
     with pytest.raises(MissingCredentialsError):
         make_embedder(cache, embedder="text-embedding-3-small")

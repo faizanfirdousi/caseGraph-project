@@ -22,7 +22,7 @@ import yaml
 from casegraph.config import (
     StubNotAllowedError,
     load_env,
-    require_openai_api_key,
+    require_api_key,
     resolve_modes,
 )
 from casegraph.graph.gateway import GraphGateway
@@ -100,7 +100,8 @@ async def build_graph(
             f"Graph build with extraction={modes.extraction!r} requires --allow-stub."
         )
     if modes.extraction == "llm":
-        require_openai_api_key("build_graph (extraction=llm)")
+        ext_model = (config.get("extraction") or {}).get("model", "gpt-4o-mini")
+        require_api_key(f"build_graph (extraction=llm, model={ext_model})", model=str(ext_model))
 
     # Local import keeps the graph package free of an evaluation dependency at import time.
     from casegraph.evaluation.multihop import load_corpus

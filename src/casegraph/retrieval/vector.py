@@ -14,7 +14,7 @@ from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
 
-from casegraph.config import require_openai_api_key
+from casegraph.config import require_api_key
 from casegraph.retrieval.bm25 import candidate_from_record
 from casegraph.retrieval.protocol import PassageCandidate, PassageRecord, RetrievalRequest
 from casegraph.storage.cache import DiskCache, cache_key
@@ -73,7 +73,7 @@ class LitellmEmbedder:
         vectors: list[np.ndarray | None] = [self._cached(t) for t in texts]
         missing = [i for i, v in enumerate(vectors) if v is None]
         if missing:
-            require_openai_api_key(f"LitellmEmbedder ({self.model})")
+            require_api_key(f"LitellmEmbedder ({self.model})", model=self.model)
         for start in range(0, len(missing), self.batch_size):
             batch = missing[start : start + self.batch_size]
             response = litellm.embedding(model=self.model, input=[texts[i] for i in batch])
@@ -90,7 +90,7 @@ def make_embedder(cache: DiskCache, *, embedder: str) -> Embedder:
     """Instantiate the explicitly configured embedder without silent fallback (G1)."""
     if embedder == "hashing" or embedder.startswith("hashing-"):
         return HashingEmbedder()
-    require_openai_api_key(f"Embedder ({embedder})")
+    require_api_key(f"Embedder ({embedder})", model=embedder)
     return LitellmEmbedder(embedder, cache)
 
 

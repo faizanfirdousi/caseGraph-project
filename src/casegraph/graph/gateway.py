@@ -16,7 +16,7 @@ from typing import Any, Literal, Self
 from selfgraph import HydraDBStore, KuzuStore, SelfGraph, SyncSelfGraph
 from selfgraph.ids import entity_id as sg_entity_id
 
-from casegraph.config import VALID_EXTRACTION_MODES, require_openai_api_key
+from casegraph.config import VALID_EXTRACTION_MODES, require_api_key
 
 Backend = Literal["hydradb", "kuzu"]
 
@@ -223,7 +223,7 @@ class GraphGateway:
     ) -> Any:
         """Insert source text; optional structured facts skip extraction."""
         if self.config.extraction == "llm" and facts is None:
-            require_openai_api_key("GraphGateway.insert_text (extraction=llm)")
+            require_api_key("GraphGateway.insert_text (extraction=llm)", model=self.config.llm_model)
         args = {
             "source_id": source_id,
             "metadata": metadata,

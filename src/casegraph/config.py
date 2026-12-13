@@ -26,16 +26,22 @@ def load_env(env_path: str | Path = ".env") -> None:
     load_dotenv(dotenv_path=env_path, override=False)
 
 
-def require_openai_api_key(component: str) -> str:
-    """Return OPENAI_API_KEY or raise loudly (never fall back to stub/mock)."""
+def require_api_key(component: str, model: str = "") -> str:
+    """Return the required provider API key or raise loudly (no silent fallback)."""
     load_env()
-    key = os.environ.get("OPENAI_API_KEY", "").strip()
+    env_var = "OPENROUTER_API_KEY" if model.startswith("openrouter/") else "OPENAI_API_KEY"
+    key = os.environ.get(env_var, "").strip()
     if not key:
         raise MissingCredentialsError(
-            f"{component} requires OPENAI_API_KEY (set it in the environment or .env; "
+            f"{component} requires {env_var} (set it in the environment or .env; "
             "silent fallback to stub/hashing/regex is disabled)."
         )
     return key
+
+
+def require_openai_api_key(component: str) -> str:
+    """Backward-compatible wrapper requiring OPENAI_API_KEY."""
+    return require_api_key(component, model="")
 
 
 @dataclass(frozen=True)
@@ -115,3 +121,4 @@ def enforce_stub_policy(modes: ComponentModes, *, allow_stub: bool) -> None:
         raise StubNotAllowedError(
             f"Non-default stub/hashing/regex components require --allow-stub: {joined}"
         )
+

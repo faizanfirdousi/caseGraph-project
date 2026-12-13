@@ -15,7 +15,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
-from casegraph.config import require_openai_api_key
+from casegraph.config import require_api_key
 from casegraph.graph.gateway import GraphGateway
 from casegraph.graph.vocabulary import ALL_RELATION_TYPES, ENTITY_TYPES
 from casegraph.ingestion.dedup import DedupItem, build_clusters
@@ -37,10 +37,41 @@ from casegraph.storage.sqlite import (
     version_id_for,
 )
 
-EXTRACT_PROMPT_VERSION = "extract-v1"
+EXTRACT_PROMPT_VERSION = "extract-v2"
 
 EXTRACT_SYSTEM_PROMPT = f"""You extract structured evidence claims and entity relations from a news article.
-You MUST return a single JSON object with keys "entities", "relations", and "claims".
+You MUST return a single JSON object matching this exact schema:
+{{
+  "entities": [
+    {{"type": "Person|Organization|Location|Event|Product", "name": "canonical entity name"}}
+  ],
+  "relations": [
+    {{
+      "subject_type": "Person|Organization|Location|Event|Product",
+      "subject_name": "canonical entity name",
+      "predicate": "CONTROLLED_PREDICATE",
+      "object_type": "Person|Organization|Location|Event|Product",
+      "object_name": "canonical entity name",
+      "event_time": "ISO-8601 string or null",
+      "quote": "exact verbatim substring from the article body"
+    }}
+  ],
+  "claims": [
+    {{
+      "subject_type": "Person|Organization|Location|Event|Product",
+      "subject_name": "canonical subject entity name (keep consistent across articles, e.g. Gantry Crane 4, Port Meridian)",
+      "predicate": "concise_snake_case_attribute (e.g. damaged_containers_count, estimated_loss, collapse_time, reported_cause, hazardous_cargo_status, berth_capacity)",
+      "slot_type": "numeric|temporal|attribution|entity",
+      "value_raw": "raw value phrase from text",
+      "value_norm": "normalized value (e.g. 14:containers, usd:4200000, 2026-11-04T06:15:00Z, 12:berths)",
+      "attributed_to": "attributed speaker or organization, or null",
+      "quote": "exact verbatim substring from the article body",
+      "event_time": "ISO-8601 string or null",
+      "time_precision": "exact|day|month|year|inferred_from_pub|unknown",
+      "confidence": 0.9
+    }}
+  ]
+}}
 
 Controlled entity types: {sorted(ENTITY_TYPES)}
 Controlled relation predicates: {sorted(ALL_RELATION_TYPES)}
@@ -48,12 +79,12 @@ Allowed slot_type values: {sorted(VALID_SLOT_TYPES)}
 Allowed time_precision values: {sorted(VALID_TIME_PRECISIONS)}
 
 Rules:
-1. Every quote MUST be copied verbatim from the article body.
-2. Resolve relative dates ("yesterday", "today", "last week") against the provided published_at
-   timestamp and set time_precision accordingly ("day", "month", "year", "exact", "inferred_from_pub", or "unknown").
-3. Extract scalar numbers, timestamps, and attributions into "claims" with value_raw and normalized value_norm
-   (canonical number/unit, ISO timestamp, or concise normalized string), plus attributed_to when stated by a named party.
-4. Never invent facts not stated in the article body."""
+1. Every "quote" MUST be copied verbatim from the article body (never paraphrase).
+2. Always include "subject_name", "predicate", and "quote" on every relation and claim.
+3. If an "Incident" context line is given, use that exact Event name (subject_type="Event") for claims about the overall incident (counts, damages, collapse/event time, cause, hazardous cargo) so claims across articles resolve to the same subject.
+4. Resolve relative dates ("yesterday", "today", "last week") against the provided published_at timestamp and set time_precision accordingly.
+5. Extract every numeric figure, timestamp, and attributed statement (especially conflicting or corrected figures) into "claims".
+6. Never invent facts not stated in the article body."""
 
 _NUM_RE = re.compile(r"([-+]?\d+(?:\.\d+)?)\s*(million|billion|thousand|percent|%|containers|km|m|kg|knots)?", re.IGNORECASE)
 _WS_RE = re.compile(r"\s+")
@@ -71,14 +102,15 @@ class JSONLLMClient(Protocol):
 class LitellmJSONClient:
     """Production JSON LLM client via litellm (temperature 0; requires OPENAI_API_KEY)."""
 
-    def __init__(self, model: str = "gpt-4o-mini") -> None:
-        require_openai_api_key(f"LitellmJSONClient ({model})")
+    def __init__(self, model: str = "gpt-4o-mini", *, max_tokens: int = 1024) -> None:
+        require_api_key(f"LitellmJSONClient ({model})", model=model)
         self.model = model
+        self.max_tokens = max_tokens
 
     def complete_json(self, *, system: str, user: str) -> dict[str, Any]:
         import litellm
 
-        require_openai_api_key(f"LitellmJSONClient ({self.model})")
+        require_api_key(f"LitellmJSONClient ({self.model})", model=self.model)
         resp = litellm.completion(
             model=self.model,
             messages=[
@@ -86,9 +118,13 @@ class LitellmJSONClient:
                 {"role": "user", "content": user},
             ],
             temperature=0,
+            max_tokens=self.max_tokens,
             response_format={"type": "json_object"},
         )
-        return json.loads(resp.choices[0].message.content)
+        raw = (resp.choices[0].message.content or "").strip()
+        if raw.startswith("```"):
+            raw = raw.strip("`").removeprefix("json").strip()
+        return json.loads(raw)
 
 
 def normalize_slot_value(slot_type: str, value_raw: str) -> str:
@@ -150,8 +186,11 @@ def build_extraction_prompt(
     publisher: str,
     published_at: str | None,
     body: str,
+    incident_title: str | None = None,
 ) -> str:
+    prefix = f"Incident (canonical Event subject): {incident_title}\n" if incident_title else ""
     return (
+        f"{prefix}"
         f"Title: {title}\n"
         f"Publisher: {publisher}\n"
         f"published_at: {published_at or 'unknown'}\n\n"
@@ -285,12 +324,14 @@ def extract_document(
     published_at: str | None,
     body: str,
     namespace: str = "casegraph",
+    incident_title: str | None = None,
 ) -> ExtractedDocumentBundle:
     prompt = build_extraction_prompt(
         title=title,
         publisher=publisher,
         published_at=published_at,
         body=body,
+        incident_title=incident_title,
     )
     raw = llm.complete_json(system=EXTRACT_SYSTEM_PROMPT, user=prompt)
     return parse_and_validate_extraction(
@@ -441,6 +482,7 @@ async def ingest_incident_manifest(
                     published_at=art.get("published_at"),
                     body=norm_body,
                     namespace=namespace,
+                    incident_title=manifest.get("title"),
                 )
             else:
                 raise RuntimeError(f"No llm client or seed extraction available for {art['canonical_url']}")

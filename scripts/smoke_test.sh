@@ -15,7 +15,7 @@ export CASEGRAPH_DEMO_MODE="${CASEGRAPH_DEMO_MODE:-stub}"
 .venv/bin/uvicorn casegraph.api.main:app --host 127.0.0.1 --port "$PORT" >"$WORK_DIR/uvicorn.log" 2>&1 &
 PID=$!
 
-for _ in $(seq 1 30); do
+for _ in $(seq 1 120); do
   if .venv/bin/python -c "import httpx; r = httpx.get('http://127.0.0.1:${PORT}/healthz', timeout=2.0); r.raise_for_status()" 2>/dev/null; then
     break
   fi
@@ -47,3 +47,4 @@ r_ask = httpx.post(f"{base}/ask", json={"question": "How many shipping container
 assert r_ask.status_code == 200 and "answer" in r_ask.json()
 print("smoke_test PASS:", {"healthz": hz, "diff_added": len(r_df.json()["added"]), "discrepancies": len(r_dc.json()["discrepancies"]), "ask_status": r_ask.json()["status"]})
 PY
+

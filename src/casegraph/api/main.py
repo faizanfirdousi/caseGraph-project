@@ -123,17 +123,24 @@ async def bootstrap_workspace(
     if seed_data is None and seed_path.exists():
         seed_data = json.loads(seed_path.read_text(encoding="utf-8"))
 
-    has_key = bool(os.environ.get("OPENAI_API_KEY", "").strip())
+    has_openai = bool(os.environ.get("OPENAI_API_KEY", "").strip())
+    has_openrouter = bool(os.environ.get("OPENROUTER_API_KEY", "").strip())
+    has_key = has_openai or has_openrouter
     allow_demo_stub = os.environ.get("CASEGRAPH_DEMO_MODE", "").lower() == "stub"
 
+    default_model = (
+        "openrouter/openai/gpt-4o-mini" if (has_openrouter and not has_openai) else "gpt-4o-mini"
+    )
+    chosen_model = os.environ.get("CASEGRAPH_MODEL", default_model)
+
     llm_client = llm_override
-    if llm_client is None and has_key:
-        llm_client = LitellmJSONClient(model="gpt-4o-mini")
+    if llm_client is None and has_key and not allow_demo_stub:
+        llm_client = LitellmJSONClient(model=chosen_model)
     elif llm_client is None and (allow_demo_stub or seed_data is not None):
         llm_client = _DemoSeedFallbackLLM()
 
     if manifest_path.exists():
-        if seed_data is None and llm_override is None and not has_key and allow_demo_stub:
+        if seed_data is None and llm_override is None and (not has_key or allow_demo_stub):
             seed_data = fictional_seed_extractions()
         await ingest_incident_manifest(
             store=store,
@@ -149,7 +156,7 @@ async def bootstrap_workspace(
     if answerer_override is not None:
         answerer = answerer_override
     elif has_key and not allow_demo_stub:
-        answerer = Answerer(cache, model="gpt-4o-mini", mode="llm")
+        answerer = Answerer(cache, model=chosen_model, mode="llm")
     else:
         answerer = Answerer(cache, mode="stub")
 
@@ -201,6 +208,7 @@ def create_app(state: WorkspaceState | None = None) -> FastAPI:
             "notice": ws.notice,
             "backend": ws.gateway.backend,
             "answer_mode": ws.answerer.mode,
+            "answer_model": ws.answerer.model,
             "snapshots": len(snaps),
             "discrepancies": len(discs),
         }
