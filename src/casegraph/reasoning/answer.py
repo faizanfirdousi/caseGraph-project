@@ -11,10 +11,10 @@ shape as the LLM path.
 from __future__ import annotations
 
 import hashlib
-import os
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from casegraph.config import VALID_ANSWER_MODES, require_openai_api_key
 from casegraph.reasoning.verify import CitedClaim
 from casegraph.retrieval.packer import PackedContext
 from casegraph.storage.cache import DiskCache, cache_key
@@ -87,10 +87,16 @@ class Answerer:
         *,
         model: str = "gpt-4o-mini",
         prompt_version: str = PROMPT_VERSION,
+        mode: str = "llm",
     ) -> None:
+        if mode not in VALID_ANSWER_MODES:
+            raise ValueError(f"answer_mode must be one of {sorted(VALID_ANSWER_MODES)}; got {mode!r}")
+        if mode == "llm":
+            require_openai_api_key(f"Answerer (mode=llm, model={model})")
         self.cache = cache
         self.model = model
         self.prompt_version = prompt_version
+        self.mode = mode
 
     def answer(
         self,
@@ -100,7 +106,8 @@ class Answerer:
         system_id: str = "",
         graph_path: list[str] | None = None,
     ) -> Answer:
-        key = cache_key(self.model, self.prompt_version, question, context_hash(packed.context_text))
+        effective_model = self.model if self.mode == "llm" else "stub"
+        key = cache_key(effective_model, self.prompt_version, question, context_hash(packed.context_text))
         cached = self.cache.get(key)
         if cached is not None:
             answer = _from_dict(cached, cached=True)
@@ -108,11 +115,11 @@ class Answerer:
                 answer.graph_path = graph_path
             return answer
 
-        if os.environ.get("OPENAI_API_KEY"):
+        if self.mode == "llm":
             answer = self._llm(question, packed, graph_path)
         else:
             answer = self._mock(question, packed)
-        self.cache.set(key, _to_dict(answer), model=self.model)
+        self.cache.set(key, _to_dict(answer), model=effective_model)
         return answer
 
     def _mock(self, question: str, packed: PackedContext) -> Answer:
@@ -120,7 +127,7 @@ class Answerer:
             return Answer(
                 answer="Insufficient information.",
                 status="insufficient",
-                model="mock",
+                model="stub",
                 unknowns=["no evidence packed"],
             )
         top = packed.passages[0]
@@ -135,8 +142,8 @@ class Answerer:
             answer=quote,
             status="supported",
             claims=[claim],
-            model="mock",
-            unknowns=["mock answerer: no OPENAI_API_KEY configured"],
+            model="stub",
+            unknowns=["stub answerer (--allow-stub): extractive stub, not an LLM"],
         )
 
     def _llm(self, question: str, packed: PackedContext, graph_path: list[str] | None) -> Answer:
@@ -144,6 +151,7 @@ class Answerer:
 
         import litellm
 
+        require_openai_api_key(f"Answerer (mode=llm, model={self.model})")
         messages = [
             {"role": "system", "content": PROMPT},
             {"role": "user", "content": f"{packed.context_text}\n\nQuestion: {question}"},
@@ -159,9 +167,15 @@ class Answerer:
         try:
             data = json.loads(content)
         except (TypeError, ValueError):
-            fallback = self._mock(question, packed)
-            fallback.unknowns.append("LLM returned unparseable JSON")
-            return fallback
+            return Answer(
+                answer="Insufficient information.",
+                status="insufficient",
+                claims=[],
+                graph_path=graph_path or [],
+                unknowns=["LLM returned unparseable JSON"],
+                model=self.model,
+                cost_usd=cost,
+            )
 
         claims = [
             CitedClaim(

@@ -63,10 +63,15 @@ def render_report(data: dict) -> str:
         f"- Extraction: `{meta.get('extraction', '?')}`  ·  answerer: `{meta.get('answer_mode', '?')}`"
         f"  ·  answer model: `{meta.get('model', '?')}`  ·  embedder: `{meta.get('embedder', '?')}`"
     )
+    git_label = meta.get("git_sha") or "n/a"
+    if meta.get("git_sha") and meta.get("git_dirty"):
+        git_label += "-dirty"
     lines.append(
         f"- Config hash: `{meta['config_hash']}`  ·  source_map: `{meta.get('source_map_hash') or 'n/a'}`"
-        f"  ·  git: `{meta.get('git_sha') or 'n/a'}`"
+        f"  ·  git: `{git_label}`"
     )
+    if meta.get("rerun_reason"):
+        lines.append(f"- Rerun reason: `{meta['rerun_reason']}`")
     lines.append("")
     non_default = meta.get("non_default") or []
     if non_default:

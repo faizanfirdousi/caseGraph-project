@@ -12,9 +12,8 @@ import asyncio
 import hashlib
 import json
 import math
-import os
 import statistics
-import subprocess
+import sys
 import time
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -24,6 +23,13 @@ from typing import Any
 import numpy as np
 import yaml
 
+from casegraph.config import (
+    enforce_stub_policy,
+    load_env,
+    resolve_modes,
+)
+from casegraph.evaluation.gates import git_state, verify_test_split_gate
+from casegraph.evaluation.ledger import DEFAULT_LEDGER_PATH, append_ledger_entry
 from casegraph.evaluation.metrics import answer_correct, evidence_metrics
 from casegraph.evaluation.multihop import (
     corpus_by_url,
@@ -46,7 +52,7 @@ from casegraph.retrieval.fusion import FusionRetriever, by_document
 from casegraph.retrieval.graph import GraphRetriever
 from casegraph.retrieval.packer import pack_candidates
 from casegraph.retrieval.protocol import RetrievalRequest, load_records
-from casegraph.retrieval.vector import MetadataVectorRetriever, VectorRetriever, default_embedder
+from casegraph.retrieval.vector import MetadataVectorRetriever, VectorRetriever, make_embedder
 from casegraph.storage.cache import DiskCache
 from casegraph.storage.sqlite import EvidenceStore
 
@@ -87,15 +93,7 @@ def config_hash(path: str | Path) -> str:
 
 
 def git_sha() -> str | None:
-    try:
-        return subprocess.run(
-            ["git", "rev-parse", "--short", "HEAD"],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout.strip()
-    except (OSError, subprocess.CalledProcessError):
-        return None
+    return git_state().sha
 
 
 def file_hash(path: str | Path) -> str | None:
@@ -103,11 +101,6 @@ def file_hash(path: str | Path) -> str | None:
     if not p.exists():
         return None
     return hashlib.sha256(p.read_bytes()).hexdigest()[:16]
-
-
-def answer_mode() -> str:
-    """Which answerer the run will use. Recorded in the run record (rule 5)."""
-    return "llm" if os.environ.get("OPENAI_API_KEY") else "mock"
 
 
 def build_retrievers(
@@ -289,10 +282,45 @@ async def run(
     limit: int | None = None,
     output_dir: str | None = None,
     reindex: bool = False,
+    allow_stub: bool = False,
+    answer_mode_override: str | None = None,
+    embedder_override: str | None = None,
+    extraction_override: str | None = None,
+    purpose: str | None = None,
+    rerun_reason: str | None = None,
+    ledger_path: str | Path | None = DEFAULT_LEDGER_PATH,
+    repo_root: str | Path = ".",
 ) -> dict[str, Any]:
+    load_env()
     cfg = load_config(config_path)
     paths = cfg.get("paths", {})
     systems = systems or cfg.get("systems", DEFAULT_SYSTEMS)
+    modes = resolve_modes(
+        cfg,
+        answer_mode=answer_mode_override,
+        embedder=embedder_override,
+        extraction=extraction_override,
+    )
+    enforce_stub_policy(modes, allow_stub=allow_stub)
+    cfg_hash = config_hash(config_path)
+
+    store = EvidenceStore(paths["sqlite"])
+    if split == "test":
+        verify_test_split_gate(
+            modes=modes,
+            allow_stub=allow_stub,
+            config_hash=cfg_hash,
+            store=store,
+            rerun_reason=rerun_reason,
+            repo_root=repo_root,
+        )
+
+    if modes.uses_stub:
+        print(
+            "NOT RESULTS: running with non-default stub/hashing/regex components: "
+            + "; ".join(modes.non_default_reasons),
+            file=sys.stderr,
+        )
 
     corpus = load_corpus(paths["multihop_corpus"])
     questions = load_qa(paths["multihop_qa"])
@@ -311,7 +339,6 @@ async def run(
         splits = load_splits(splits_path)
     selected = select_split(questions, splits, split, limit=limit)
 
-    store = EvidenceStore(paths["sqlite"])
     if reindex or not store.iter_passage_rows():
         register_corpus(
             store,
@@ -328,8 +355,13 @@ async def run(
         cache,
         model=cfg.get("answer", {}).get("model", "gpt-4o-mini"),
         prompt_version=cfg.get("answer", {}).get("prompt_version", "answer-v1"),
+        mode=modes.answer_mode,
     )
-    embedder = default_embedder(cache, model=cfg.get("embedding", {}).get("model", "text-embedding-3-small"))
+    embedder = (
+        make_embedder(cache, embedder=modes.embedder)
+        if ({"B", "C", "E", "F"} & set(systems))
+        else None
+    )
     gate = AnswerabilityGate(
         enabled=cfg.get("answerability_enabled", True),
         max_missing=cfg.get("answerability_max_missing", 2),
@@ -341,7 +373,7 @@ async def run(
     source_map_file: Path | None = None
     source_check: dict[str, list[str]] | None = None
     if GRAPH_SYSTEMS & set(systems):
-        gateway = GraphGateway.from_eval_yaml(config_path)
+        gateway = GraphGateway.from_eval_yaml(config_path, extraction_override=modes.extraction)
         await gateway.__aenter__()
         source_map_file = source_map_path(cfg)
         if not source_map_file.exists():
@@ -392,22 +424,13 @@ async def run(
         for system in systems
     }
 
-    embedder_name = getattr(embedder, "name", "?")
-    mode = answer_mode()
-    extraction = (
-        gateway.config.extraction
-        if gateway is not None
-        else cfg.get("store", {}).get("extraction", "regex")
-    )
+    embedder_name = getattr(embedder, "name", modes.embedder)
+    mode = modes.answer_mode
+    extraction = modes.extraction
     # Rule 5: any run using a stub answerer / hashing embedder / regex extraction
     # must say so in its header, and its numbers must not be called results.
-    non_default: list[str] = []
-    if mode != "llm":
-        non_default.append(f"answerer={mode} (extractive stub, not an LLM)")
-    if str(embedder_name).startswith("hashing"):
-        non_default.append(f"embedder={embedder_name} (not a semantic model)")
-    if extraction != "llm":
-        non_default.append(f"extraction={extraction} (not LLM extraction)")
+    non_default = list(modes.non_default_reasons)
+    gstate = git_state(repo_root)
 
     run_record = {
         "run_id": run_id,
@@ -421,9 +444,12 @@ async def run(
         "extraction": extraction,
         "answer_mode": mode,
         "embedder": embedder_name,
-        "model": answerer.model,
-        "config_hash": config_hash(config_path),
-        "git_sha": git_sha(),
+        "model": answerer.model if mode == "llm" else "stub",
+        "config_hash": cfg_hash,
+        "git_sha": gstate.sha,
+        "git_dirty": gstate.dirty,
+        "purpose": purpose or split,
+        "rerun_reason": rerun_reason,
         "created_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "source_check": {
             "expected": len(source_map) if source_map else 0,
@@ -445,6 +471,8 @@ async def run(
     (run_dir / "report.md").write_text(render_report(data))
     _persist_sqlite(store, meta, rows)
     store.close()
+    if ledger_path is not None:
+        append_ledger_entry(meta, overall, ledger_path=ledger_path, purpose=purpose or split)
     return {"run_id": run_id, "run_dir": str(run_dir), "meta": meta, "overall": overall}
 
 
@@ -481,6 +509,12 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--output", default=None)
     parser.add_argument("--reindex", action="store_true")
+    parser.add_argument("--allow-stub", action="store_true")
+    parser.add_argument("--answer-mode", choices=["llm", "stub"], default=None)
+    parser.add_argument("--embedder", default=None)
+    parser.add_argument("--extraction", choices=["llm", "regex"], default=None)
+    parser.add_argument("--purpose", default=None)
+    parser.add_argument("--rerun-reason", default=None)
     args = parser.parse_args(argv)
 
     systems = args.systems.split(",") if args.systems else None
@@ -492,6 +526,12 @@ def main(argv: list[str] | None = None) -> None:
             limit=args.limit,
             output_dir=args.output,
             reindex=args.reindex,
+            allow_stub=args.allow_stub,
+            answer_mode_override=args.answer_mode,
+            embedder_override=args.embedder,
+            extraction_override=args.extraction,
+            purpose=args.purpose,
+            rerun_reason=args.rerun_reason,
         )
     )
     print(f"run {result['run_id']} -> {result['run_dir']}")

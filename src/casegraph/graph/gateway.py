@@ -16,6 +16,8 @@ from typing import Any, Literal, Self
 from selfgraph import HydraDBStore, KuzuStore, SelfGraph, SyncSelfGraph
 from selfgraph.ids import entity_id as sg_entity_id
 
+from casegraph.config import VALID_EXTRACTION_MODES, require_openai_api_key
+
 Backend = Literal["hydradb", "kuzu"]
 
 
@@ -41,8 +43,10 @@ class GatewayConfig:
     # builds superlinear). None keeps the SelfGraph preset default.
     resolver: str | None = None
     # Extraction tier for insert.text when no per-call facts are supplied
-    # ("regex" | "spacy" | "llm"). Reported in the run record (rule 5).
+    # ("llm" | "regex"). Reported in the run record (rule 5).
     extraction: str = "regex"
+    # Model passed to SelfGraph when extraction == "llm" ("provider/model").
+    llm_model: str = "openai/gpt-4o-mini"
     # Record raw SDK payloads under this dir when set (Gate 0 / tests).
     raw_log_dir: str | None = None
 
@@ -64,7 +68,12 @@ class GraphGateway:
     _raw: list[RawCall] = field(default_factory=list, repr=False)
 
     @classmethod
-    def from_eval_yaml(cls, path: str | Path = "eval.yaml") -> GraphGateway:
+    def from_eval_yaml(
+        cls,
+        path: str | Path = "eval.yaml",
+        *,
+        extraction_override: str | None = None,
+    ) -> GraphGateway:
         import yaml
 
         data = yaml.safe_load(Path(path).read_text())
@@ -75,6 +84,18 @@ class GraphGateway:
         # Dev may force the embedded KuzuStore (e.g. CASEGRAPH_BACKEND=kuzu) without
         # editing the frozen config; HydraDB remains the reported backend.
         backend = os.environ.get("CASEGRAPH_BACKEND") or store.get("backend", "hydradb")
+        ext_mode = (
+            extraction_override
+            or data.get("extraction_mode")
+            or store.get("extraction")
+            or (data.get("extraction") or {}).get("mode")
+        )
+        if ext_mode not in VALID_EXTRACTION_MODES:
+            raise ValueError(
+                f"Explicit extraction mode must be one of {sorted(VALID_EXTRACTION_MODES)}; got {ext_mode!r}"
+            )
+        raw_model = (data.get("extraction") or {}).get("model", "gpt-4o-mini")
+        llm_model = raw_model if "/" in str(raw_model) else f"openai/{raw_model}"
         return cls(
             GatewayConfig(
                 backend=backend,
@@ -84,7 +105,8 @@ class GraphGateway:
                 kuzu_path=store.get("kuzu_path", "data/graphs/dev.kuzu"),
                 kuzu_buffer_mb=store.get("kuzu_buffer_mb", 1024),
                 resolver=store.get("resolver"),
-                extraction=store.get("extraction", "regex"),
+                extraction=ext_mode,
+                llm_model=llm_model,
             )
         )
 
@@ -97,12 +119,14 @@ class GraphGateway:
         return KuzuStore(str(path), buffer_pool_size=self.config.kuzu_buffer_mb << 20)
 
     async def __aenter__(self) -> Self:
-        self._graph = SelfGraph(
-            self._make_store(),
-            namespace=self.config.namespace,
-            extraction=self.config.extraction,  # reported in the run record (rule 5)
-            resolver=self.config.resolver,
-        )
+        kwargs: dict[str, Any] = {
+            "namespace": self.config.namespace,
+            "extraction": self.config.extraction,  # reported in the run record (rule 5)
+            "resolver": self.config.resolver,
+        }
+        if self.config.extraction == "llm":
+            kwargs["llm"] = self.config.llm_model
+        self._graph = SelfGraph(self._make_store(), **kwargs)
         await self._graph.__aenter__()
         return self
 
@@ -187,6 +211,8 @@ class GraphGateway:
         **kwargs: Any,
     ) -> Any:
         """Insert source text; optional structured facts skip extraction."""
+        if self.config.extraction == "llm" and facts is None:
+            require_openai_api_key("GraphGateway.insert_text (extraction=llm)")
         args = {
             "source_id": source_id,
             "metadata": metadata,

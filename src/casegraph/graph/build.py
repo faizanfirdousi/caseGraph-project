@@ -18,6 +18,12 @@ from typing import Any
 
 import yaml
 
+from casegraph.config import (
+    StubNotAllowedError,
+    load_env,
+    require_openai_api_key,
+    resolve_modes,
+)
 from casegraph.graph.gateway import GraphGateway
 from casegraph.ingestion.normalize import normalize_body
 from casegraph.ingestion.register import version_id_for_body
@@ -31,8 +37,19 @@ async def build_graph(
     config_path: str | Path = "eval.yaml",
     *,
     limit: int | None = None,
+    extraction_override: str | None = None,
+    allow_stub: bool = False,
 ) -> dict[str, Any]:
+    load_env()
     config = yaml.safe_load(Path(config_path).read_text())
+    modes = resolve_modes(config, extraction=extraction_override)
+    if modes.extraction != "llm" and not allow_stub:
+        raise StubNotAllowedError(
+            f"Graph build with extraction={modes.extraction!r} requires --allow-stub."
+        )
+    if modes.extraction == "llm":
+        require_openai_api_key("build_graph (extraction=llm)")
+
     # Local import keeps the graph package free of an evaluation dependency at import time.
     from casegraph.evaluation.multihop import load_corpus
 
@@ -41,7 +58,7 @@ async def build_graph(
         docs = docs[:limit]
 
     mapping: dict[str, str] = {}
-    gateway = GraphGateway.from_eval_yaml(config_path)
+    gateway = GraphGateway.from_eval_yaml(config_path, extraction_override=modes.extraction)
     start = time.monotonic()
     async with gateway:
         for i, doc in enumerate(docs, 1):
@@ -70,7 +87,26 @@ async def build_graph(
     out = source_map_path(config)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(mapping, indent=2, sort_keys=True) + "\n")
-    return {"documents": len(docs), "sources": len(mapping), "path": str(out)}
+    meta_path = out.with_name("graph_meta.json")
+    meta_path.write_text(
+        json.dumps(
+            {
+                "backend": gateway.backend,
+                "graph": gateway.graph_description,
+                "extraction": modes.extraction,
+                "documents": len(docs),
+                "sources": len(mapping),
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+    return {
+        "documents": len(docs),
+        "sources": len(mapping),
+        "path": str(out),
+        "extraction": modes.extraction,
+    }
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -79,8 +115,17 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="casegraph.graph.build")
     parser.add_argument("--config", default="eval.yaml")
     parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument("--extraction", choices=["llm", "regex"], default=None)
+    parser.add_argument("--allow-stub", action="store_true")
     args = parser.parse_args(argv)
-    result = asyncio.run(build_graph(args.config, limit=args.limit))
+    result = asyncio.run(
+        build_graph(
+            args.config,
+            limit=args.limit,
+            extraction_override=args.extraction,
+            allow_stub=args.allow_stub,
+        )
+    )
     print(
         f"built graph documents={result['documents']} sources={result['sources']} -> {result['path']}"
     )

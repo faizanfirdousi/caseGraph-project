@@ -25,8 +25,8 @@ data/raw/
 # Real incident article text stays local (rule 6 — never commit article text)
 data/incident/articles/
 
-# Eval outputs (large; the frozen report is copied into benchmark/)
-results/
+# Eval outputs (large; the frozen report is copied into benchmark/results/)
+/results/
 
 # Secrets
 .env

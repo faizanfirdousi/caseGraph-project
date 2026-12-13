@@ -8,13 +8,13 @@ model is used and every vector is cached on disk (§4.4, §8.2).
 from __future__ import annotations
 
 import hashlib
-import os
 import re
 from collections.abc import Iterable
 from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
 
+from casegraph.config import require_openai_api_key
 from casegraph.retrieval.bm25 import candidate_from_record
 from casegraph.retrieval.protocol import PassageCandidate, PassageRecord, RetrievalRequest
 from casegraph.storage.cache import DiskCache, cache_key
@@ -72,6 +72,8 @@ class LitellmEmbedder:
 
         vectors: list[np.ndarray | None] = [self._cached(t) for t in texts]
         missing = [i for i, v in enumerate(vectors) if v is None]
+        if missing:
+            require_openai_api_key(f"LitellmEmbedder ({self.model})")
         for start in range(0, len(missing), self.batch_size):
             batch = missing[start : start + self.batch_size]
             response = litellm.embedding(model=self.model, input=[texts[i] for i in batch])
@@ -84,10 +86,16 @@ class LitellmEmbedder:
         return _l2_normalize(matrix)
 
 
+def make_embedder(cache: DiskCache, *, embedder: str) -> Embedder:
+    """Instantiate the explicitly configured embedder without silent fallback (G1)."""
+    if embedder == "hashing" or embedder.startswith("hashing-"):
+        return HashingEmbedder()
+    require_openai_api_key(f"Embedder ({embedder})")
+    return LitellmEmbedder(embedder, cache)
+
+
 def default_embedder(cache: DiskCache, *, model: str = "text-embedding-3-small") -> Embedder:
-    if os.environ.get("OPENAI_API_KEY"):
-        return LitellmEmbedder(model, cache)
-    return HashingEmbedder()
+    return make_embedder(cache, embedder=model)
 
 
 def _ranks(scores: np.ndarray, top_k: int) -> list[int]:
