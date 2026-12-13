@@ -37,8 +37,9 @@ class GatewayConfig:
     auth_token: str | None = None
     namespace: str = "casegraph"
     kuzu_path: str = "data/graphs/dev.kuzu"
-    # Embedded KuzuStore buffer pool (MB); 128 MB is too small for the full corpus.
-    kuzu_buffer_mb: int = 1024
+    # Embedded KuzuStore buffer pool (MB); kept modest by default so parallel
+    # processes do not exhaust RAM (override higher only for full-corpus builds).
+    kuzu_buffer_mb: int = 256
     # Entity-resolution mode ("exact" avoids the fuzzy full-scan that makes large
     # builds superlinear). None keeps the SelfGraph preset default.
     resolver: str | None = None
@@ -73,6 +74,8 @@ class GraphGateway:
         path: str | Path = "eval.yaml",
         *,
         extraction_override: str | None = None,
+        kuzu_path_override: str | None = None,
+        kuzu_buffer_mb_override: int | None = None,
     ) -> GraphGateway:
         import yaml
 
@@ -102,8 +105,12 @@ class GraphGateway:
                 uri=store.get("uri", "bolt://127.0.0.1:7687"),
                 auth_token=token,
                 namespace=store.get("namespace", "casegraph"),
-                kuzu_path=store.get("kuzu_path", "data/graphs/dev.kuzu"),
-                kuzu_buffer_mb=store.get("kuzu_buffer_mb", 1024),
+                kuzu_path=kuzu_path_override or store.get("kuzu_path", "data/graphs/dev.kuzu"),
+                kuzu_buffer_mb=(
+                    kuzu_buffer_mb_override
+                    if kuzu_buffer_mb_override is not None
+                    else store.get("kuzu_buffer_mb", 512)
+                ),
                 resolver=store.get("resolver"),
                 extraction=ext_mode,
                 llm_model=llm_model,
@@ -126,6 +133,10 @@ class GraphGateway:
         }
         if self.config.extraction == "llm":
             kwargs["llm"] = self.config.llm_model
+            kwargs["llm_tasks"] = {
+                "preferences": {"enabled": False},
+                "decisions": {"enabled": False},
+            }
         self._graph = SelfGraph(self._make_store(), **kwargs)
         await self._graph.__aenter__()
         return self

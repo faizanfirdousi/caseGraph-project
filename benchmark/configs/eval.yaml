@@ -44,15 +44,14 @@ systems:
   - F  # Hybrid B+D (RRF)
 
 store:
-  # Reporting backend (D2). Dev may set CASEGRAPH_BACKEND=kuzu.
-  backend: hydradb
+  # Embedded Kuzu for both deployed demo and benchmark (unless HydraDB required).
+  backend: kuzu
   uri: "bolt://127.0.0.1:7687"
   auth_env: HYDRADB_TOKEN
   namespace: casegraph
   kuzu_path: data/graphs/dev.kuzu
-  # Embedded KuzuStore buffer pool (MB). Entity resolution scans the key table, so a
-  # small pool exhausts on a full-corpus build; give it room (dev fallback only).
-  kuzu_buffer_mb: 8192
+  # Embedded KuzuStore buffer pool (MB) for normal queries; full builds pass --buffer-mb.
+  kuzu_buffer_mb: 512
   # source_version -> version_id map written by `make build-graph`; read by system D/F.
   source_map: data/graphs/source_map.json
   # Entity resolution. "default" is SelfGraph's native resolver AND takes the indexed
@@ -67,3 +66,4 @@ paths:
   sqlite: data/sqlite/casegraph.sqlite
   llm_cache: data/cache/llm
   results: results
+
