@@ -21,7 +21,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
-from casegraph.config import require_api_key
+from casegraph.config import BudgetExceededError, UnknownModelPriceError, require_api_key
 from casegraph.graph.gateway import GraphGateway
 from casegraph.graph.vocabulary import ALL_RELATION_TYPES, ENTITY_TYPES
 from casegraph.ingestion.dedup import DedupItem, build_clusters
@@ -96,8 +96,8 @@ _NUM_RE = re.compile(r"([-+]?\d+(?:\.\d+)?)\s*([a-z%]+)?", re.IGNORECASE)
 _WS_RE = re.compile(r"\s+")
 
 
-class BudgetExceededError(RuntimeError):
-    """Raised when a job or call exceeds its max_llm_calls or spend_cap_usd."""
+def _estimate_tokens_fallback(text: str) -> int:
+    return max(1, (len(text) + 3) // 4) if text else 0
 
 
 class JobCancelledError(RuntimeError):
@@ -146,7 +146,7 @@ class LitellmJSONClient:
         self._sleep = sleep_fn
         self._jitter = jitter_fn
 
-    def complete_json(self, *, system: str, user: str) -> dict[str, Any]:
+    def complete_json_with_usage(self, *, system: str, user: str) -> tuple[dict[str, Any], int, int]:
         import litellm
 
         require_api_key(f"LitellmJSONClient ({self.model})", model=self.model)
@@ -166,7 +166,15 @@ class LitellmJSONClient:
                 raw = (resp.choices[0].message.content or "").strip()
                 if raw.startswith("```"):
                     raw = raw.strip("`").removeprefix("json").strip()
-                return json.loads(raw)
+                parsed = json.loads(raw)
+                usage = getattr(resp, "usage", None)
+                in_tok = int(getattr(usage, "prompt_tokens", 0) or 0)
+                out_tok = int(getattr(usage, "completion_tokens", 0) or 0)
+                if in_tok <= 0:
+                    in_tok = _estimate_tokens_fallback(system + "\n" + user)
+                if out_tok <= 0:
+                    out_tok = _estimate_tokens_fallback(raw)
+                return parsed, in_tok, out_tok
             except Exception as exc:
                 last_exc = exc
                 if attempt >= self.max_attempts or not _is_retryable_llm_error(exc):
@@ -175,6 +183,10 @@ class LitellmJSONClient:
                 self._sleep(delay)
         assert last_exc is not None
         raise last_exc
+
+    def complete_json(self, *, system: str, user: str) -> dict[str, Any]:
+        parsed, _in_tok, _out_tok = self.complete_json_with_usage(system=system, user=user)
+        return parsed
 
 
 def normalize_slot_value(slot_type: str, value_raw: str) -> str:
@@ -463,6 +475,9 @@ async def ingest_batch(
     max_llm_calls: int | None = None,
     cancel_check: Callable[[], bool] | None = None,
     on_item_done: Callable[[str, str, str | None, str | None, int], None] | None = None,
+    before_llm_call: Callable[[str, str, str, str], Any] | None = None,
+    on_llm_usage: Callable[[str, str | None, str, int, int, Any], None] | None = None,
+    on_llm_abort: Callable[[Any], None] | None = None,
     graph_lock: asyncio.Lock | None = None,
     fail_on_item_error: bool = False,
 ) -> dict[str, Any]:
@@ -597,12 +612,6 @@ async def ingest_batch(
                     async with sem:
                         if cancel_check is not None and cancel_check():
                             raise JobCancelledError("cancelled")
-                        async with budget_lock:
-                            if max_llm_calls is not None and llm_calls_used >= max_llm_calls:
-                                raise BudgetExceededError("budget_exceeded")
-                            llm_calls_used += 1
-                            item_calls += 1
-
                         prompt = build_extraction_prompt(
                             title=str(art["title"]),
                             publisher=str(art["publisher"]),
@@ -610,9 +619,37 @@ async def ingest_batch(
                             body=norm_body,
                             incident_title=incident_title,
                         )
-                        raw_json = await asyncio.to_thread(
-                            llm.complete_json, system=EXTRACT_SYSTEM_PROMPT, user=prompt
+                        res_tok = (
+                            before_llm_call("extract", llm.model, EXTRACT_SYSTEM_PROMPT, prompt)
+                            if before_llm_call is not None
+                            else None
                         )
+                        try:
+                            async with budget_lock:
+                                if max_llm_calls is not None and llm_calls_used >= max_llm_calls:
+                                    raise BudgetExceededError("budget_exceeded")
+                                llm_calls_used += 1
+                                item_calls += 1
+
+                            if hasattr(llm, "complete_json_with_usage"):
+                                raw_json, in_tok, out_tok = await asyncio.to_thread(
+                                    llm.complete_json_with_usage,  # type: ignore[attr-defined]
+                                    system=EXTRACT_SYSTEM_PROMPT,
+                                    user=prompt,
+                                )
+                            else:
+                                raw_json = await asyncio.to_thread(
+                                    llm.complete_json, system=EXTRACT_SYSTEM_PROMPT, user=prompt
+                                )
+                                in_tok = _estimate_tokens_fallback(EXTRACT_SYSTEM_PROMPT + "\n" + prompt)
+                                out_tok = _estimate_tokens_fallback(json.dumps(raw_json))
+                        except Exception:
+                            if on_llm_abort is not None and res_tok is not None:
+                                on_llm_abort(res_tok)
+                            raise
+
+                        if on_llm_usage is not None:
+                            on_llm_usage("extract", ver_id, llm.model, in_tok, out_tok, res_tok)
                     bundle = parse_and_validate_extraction(
                         raw=raw_json,
                         version_id=ver_id,
@@ -684,7 +721,7 @@ async def ingest_batch(
             if on_item_done is not None:
                 on_item_done(item_ref, "committed", None, ver_id, item_calls)
 
-        except (BudgetExceededError, JobCancelledError) as exc:
+        except (BudgetExceededError, UnknownModelPriceError, JobCancelledError) as exc:
             store.execute(
                 "UPDATE ingestion_runs SET status = 'failed', error = ?, finished_at = ? WHERE run_id = ?",
                 (str(exc), datetime.now(UTC).isoformat(timespec="seconds"), run_id),

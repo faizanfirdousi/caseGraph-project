@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
+from collections.abc import Callable
 from dataclasses import asdict
 from typing import Any
 
 from casegraph.ingestion.validate import locate_quote_span
-from casegraph.reasoning.answer import Answerer
+from casegraph.reasoning.answer import PROMPT, Answerer, context_hash
 from casegraph.reasoning.answerability import AnswerabilityGate
 from casegraph.reasoning.independence import summarize_independence
 from casegraph.reasoning.snapshot import claims_at_snapshot
@@ -16,7 +18,9 @@ from casegraph.retrieval.fusion import FusionRetriever, by_document
 from casegraph.retrieval.graph import GraphRetriever
 from casegraph.retrieval.packer import pack_candidates
 from casegraph.retrieval.protocol import PassageRecord, RetrievalRequest
+from casegraph.storage.cache import cache_key
 from casegraph.storage.sqlite import EvidenceStore
+from casegraph.workspaces.costs import estimate_tokens
 
 
 def load_incident_records(store: EvidenceStore, *, known_at: str | None = None) -> list[PassageRecord]:
@@ -71,6 +75,9 @@ async def ask_incident(
     budget_tokens: int = 4000,
     max_documents: int = 5,
     bfs_depth: int = 2,
+    before_llm_call: Callable[[str, str, str, str], Any] | None = None,
+    on_llm_usage: Callable[[str, str | None, str, int, int, Any, float | None], None] | None = None,
+    on_llm_abort: Callable[[Any], None] | None = None,
 ) -> dict[str, Any]:
     """Answer an incident question at an optional snapshot (known_at) and event date (as_of)."""
     records = load_incident_records(store, known_at=known_at)
@@ -115,7 +122,45 @@ async def ask_incident(
         max_documents=max_documents,
     )
 
-    answer = answerer.answer(question, packed, system_id="incident")
+    effective_model = answerer.model if answerer.mode == "llm" else "stub"
+    ask_ck = cache_key(
+        effective_model, answerer.prompt_version, question, context_hash(packed.context_text)
+    )
+    will_call_llm = answerer.mode == "llm" and answerer.cache.get(ask_ck) is None
+    user_prompt = f"{packed.context_text}\n\nQuestion: {question}"
+    res_tok = (
+        before_llm_call("ask", effective_model, PROMPT, user_prompt)
+        if (will_call_llm and before_llm_call is not None)
+        else None
+    )
+    try:
+        answer = answerer.answer(question, packed, system_id="incident")
+    except Exception:
+        if on_llm_abort is not None and res_tok is not None:
+            on_llm_abort(res_tok)
+        raise
+
+    if will_call_llm and not answer.cached and on_llm_usage is not None:
+        in_tok = estimate_tokens(PROMPT + "\n" + user_prompt)
+        out_raw = json.dumps(
+            {
+                "answer": answer.answer,
+                "status": answer.status,
+                "claims": [{"text": c.text, "quote": c.quote} for c in answer.claims],
+                "unknowns": answer.unknowns,
+            }
+        )
+        out_tok = estimate_tokens(out_raw)
+        reported_cost = float(answer.cost_usd) if getattr(answer, "cost_usd", 0.0) > 0 else None
+        on_llm_usage(
+            "ask",
+            None,
+            answer.model or effective_model,
+            in_tok,
+            out_tok,
+            res_tok,
+            reported_cost,
+        )
     gate = AnswerabilityGate(enabled=True, max_missing=2)
     gate_report = gate.evaluate(question, packed)
     status = answer.status

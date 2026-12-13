@@ -22,6 +22,7 @@ from starlette.datastructures import UploadFile
 from casegraph.config import load_env
 from casegraph.graph.gateway import GatewayConfig, GraphGateway
 from casegraph.ingestion.extract import (
+    BudgetExceededError,
     LitellmJSONClient,
     ingest_incident_manifest,
 )
@@ -40,6 +41,7 @@ from casegraph.reasoning.snapshot import (
 )
 from casegraph.storage.cache import DiskCache
 from casegraph.storage.sqlite import EvidenceStore
+from casegraph.workspaces.costs import UnknownModelPriceError, worst_case_call_cost_usd
 from casegraph.workspaces.jobs import (
     MAX_UPLOAD_BYTES,
     IngestDisabledError,
@@ -326,8 +328,10 @@ def _map_job_error(exc: Exception) -> HTTPException:
             status_code=422,
             detail={"message": str(exc), "item_errors": exc.item_errors},
         )
-    if isinstance(exc, SpendCapExceededError):
+    if isinstance(exc, (SpendCapExceededError, BudgetExceededError)):
         return HTTPException(status_code=402, detail=f"budget_exceeded: {exc}")
+    if isinstance(exc, UnknownModelPriceError):
+        return HTTPException(status_code=402, detail=f"unknown_model_price: {exc}")
     if isinstance(exc, (TooManyQueuedJobsError, JobStateError)):
         return HTTPException(status_code=409, detail=str(exc))
     if isinstance(exc, JobNotFoundError):
@@ -700,6 +704,44 @@ def create_app(
         mgr = _mgr()
         try:
             async with mgr.lease(workspace_id) as ws:
+                def _before_ask(
+                    _purpose: str, model_name: str, system_prompt: str, user_prompt: str
+                ) -> float:
+                    if not hasattr(mgr, "reserve_budget"):
+                        return 0.0
+                    wc = worst_case_call_cost_usd(
+                        model_name, system_prompt, user_prompt, max_out_tokens=1024
+                    )
+                    return mgr.reserve_budget(workspace_id, model_name=model_name, worst_case_usd=wc)
+
+                def _on_ask_usage(
+                    purpose: str,
+                    version_id: str | None,
+                    model_name: str,
+                    in_tok: int,
+                    out_tok: int,
+                    res_tok: Any,
+                    reported_cost: float | None,
+                ) -> None:
+                    if not hasattr(mgr, "record_llm_usage"):
+                        return
+                    mgr.record_llm_usage(
+                        workspace_id,
+                        ws.store,
+                        job_id=None,
+                        version_id=version_id,
+                        purpose=purpose,
+                        model=model_name,
+                        in_tokens=in_tok,
+                        out_tokens=out_tok,
+                        cost_usd=reported_cost,
+                        release_reserved=float(res_tok or 0.0),
+                    )
+
+                def _on_ask_abort(res_tok: Any) -> None:
+                    if hasattr(mgr, "release_budget"):
+                        mgr.release_budget(workspace_id, float(res_tok or 0.0))
+
                 async with ws.graph_lock:
                     result = await ask_incident(
                         store=ws.store,
@@ -708,6 +750,9 @@ def create_app(
                         question=req.question.strip(),
                         known_at=req.known_at,
                         as_of=req.as_of,
+                        before_llm_call=_before_ask,
+                        on_llm_usage=_on_ask_usage,
+                        on_llm_abort=_on_ask_abort,
                     )
                 result["workspace_id"] = ws.workspace_id
                 result["fictional"] = ws.fictional
@@ -716,6 +761,8 @@ def create_app(
         except Exception as exc:
             if isinstance(exc, HTTPException):
                 raise
+            if isinstance(exc, (BudgetExceededError, UnknownModelPriceError)):
+                raise _map_job_error(exc) from exc
             raise _map_ws_error(exc) from exc
 
     async def _do_snapshots(workspace_id: str) -> dict[str, Any]:

@@ -361,8 +361,8 @@
         if (el) el.disabled = !ingestIsEnabled;
       });
 
-      const activeWs = workspacesList.find(w => w.workspace_id === currentWsId);
-      const [snapRes, discRes, docsRes, jobsRes] = await Promise.all([
+      const [wsMetaRes, snapRes, discRes, docsRes, jobsRes] = await Promise.all([
+        fetch(wsPath("")).then(r => r.json()),
         fetch(wsPath("/snapshots")).then(r => r.json()),
         fetch(wsPath("/discrepancies")).then(r => r.json()),
         fetch(wsPath("/documents")).then(r => r.json()),
@@ -372,9 +372,14 @@
       const nDisc = (discRes.discrepancies || []).length;
       const docs = docsRes.documents || [];
       const jobs = jobsRes.jobs || [];
+      const wsInfo = wsMetaRes || activeWs || {};
+      const spentStr = `$${Number(wsInfo.spent_usd || 0).toFixed(4)}`;
+      const capStr = wsInfo.spend_cap_usd !== null && wsInfo.spend_cap_usd !== undefined
+        ? ` / $${Number(wsInfo.spend_cap_usd).toFixed(2)} cap`
+        : "";
 
       document.getElementById("health-meta").textContent =
-        `case=${activeWs ? activeWs.slug : currentWsId.slice(0, 8)} · backend=${h.backend} · answer_mode=${h.answer_mode} · docs=${docs.length} · snapshots=${snaps.length} · discrepancies=${nDisc}`;
+        `case=${wsInfo.slug || currentWsId.slice(0, 8)} · backend=${h.backend} · answer_mode=${h.answer_mode} · docs=${docs.length} · snapshots=${snaps.length} · discrepancies=${nDisc} · Spent so far: ${spentStr}${capStr}`;
 
       document.getElementById("empty-case-cta").classList.toggle("hidden", docs.length > 0);
 
@@ -432,6 +437,7 @@
               d.cluster_id ? el("span", { className: "meta" }, ` ${String(d.cluster_id).slice(0, 8)}`) : null,
             ]),
             el("td", null, String(d.claim_count ?? 0)),
+            el("td", { className: "meta" }, d.cost_unknown ? "unknown" : `$${Number(d.cost_usd || 0).toFixed(5)}`),
             el("td", null, el("span", { className: `badge ${stClass}` }, d.status || "")),
           ]);
         })
@@ -445,6 +451,7 @@
             el("th", null, "Batch (known_at)"),
             el("th", null, "Dedup"),
             el("th", null, "Claims"),
+            el("th", null, "Cost"),
             el("th", null, "Status"),
           ])),
           tbody,
@@ -892,7 +899,11 @@
             el("span", { className: `badge ${stCls}`, style: { marginLeft: "8px" } }, job.status || ""),
           ]),
           el("div", { className: "row" }, [
-            el("span", { className: "meta" }, `${job.done} / ${job.total} done · LLM calls: ${job.llm_calls_used}${job.max_llm_calls ? " / " + job.max_llm_calls : ""}`),
+            el(
+              "span",
+              { className: "meta" },
+              `${job.done} / ${job.total} done · LLM calls: ${job.llm_calls_used}${job.max_llm_calls ? " / " + job.max_llm_calls : ""} · Cost: ${job.cost_unknown ? "unknown" : "$" + Number(job.cost_usd || 0).toFixed(5)}`
+            ),
             ...actionButtons,
           ]),
         ]),

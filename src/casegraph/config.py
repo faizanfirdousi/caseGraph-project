@@ -21,6 +21,14 @@ class StubNotAllowedError(RuntimeError):
     """Raised when stub/hashing/regex components are used without --allow-stub."""
 
 
+class BudgetExceededError(RuntimeError):
+    """Raised when a job or call exceeds its max_llm_calls or spend_cap_usd."""
+
+
+class UnknownModelPriceError(RuntimeError):
+    """Raised when a workspace has spend_cap_usd set and the model price is unknown."""
+
+
 def load_env(env_path: str | Path = ".env") -> None:
     """Load environment variables from .env if present (without overriding exported env)."""
     load_dotenv(dotenv_path=env_path, override=False)

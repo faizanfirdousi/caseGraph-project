@@ -37,6 +37,11 @@ from casegraph.storage.sqlite import (
     document_id_from_url,
     version_id_for,
 )
+from casegraph.workspaces.costs import (
+    UnknownModelPriceError,
+    compute_cost_usd,
+    worst_case_call_cost_usd,
+)
 from casegraph.workspaces.manager import (
     WorkspaceArchivedError,
     WorkspaceConflictError,
@@ -53,15 +58,6 @@ MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 MAX_QUEUED_JOBS_PER_WORKSPACE = 5
 ALLOWED_UPLOAD_EXTENSIONS = frozenset({".txt", ".md", ".json", ".html", ".htm"})
 ISO_DATE_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[T\s].*)?$")
-
-# Approximate input/output token pricing in USD per 1M tokens.
-_MODEL_PRICING_PER_MTOK: dict[str, tuple[float, float]] = {
-    "gpt-4o-mini": (0.15, 0.60),
-    "openai/gpt-4o-mini": (0.15, 0.60),
-    "openrouter/openai/gpt-4o-mini": (0.15, 0.60),
-    "gpt-4o": (2.50, 10.00),
-    "openrouter/openai/gpt-4o": (2.50, 10.00),
-}
 
 
 class IngestDisabledError(PermissionError):
@@ -453,14 +449,6 @@ def inspect_articles(
     return results, normalized_articles
 
 
-def _estimate_cost(model_name: str, in_tokens: int, out_tokens: int) -> float | None:
-    rates = _MODEL_PRICING_PER_MTOK.get(model_name)
-    if rates is None:
-        return None
-    in_rate, out_rate = rates
-    return round((in_tokens / 1_000_000.0) * in_rate + (out_tokens / 1_000_000.0) * out_rate, 6)
-
-
 def preview_ingest(
     store: EvidenceStore,
     articles: list[dict[str, Any]],
@@ -500,7 +488,7 @@ def preview_ingest(
         "estimated_extract_calls": len(new_items),
         "estimated_adjudicate_calls": est_adjudicate,
         "estimated_llm_calls": len(new_items) + est_adjudicate,
-        "estimated_cost_usd": _estimate_cost(chosen_model, total_in, total_out),
+        "estimated_cost_usd": compute_cost_usd(chosen_model, total_in, total_out),
         "model": chosen_model,
         "can_submit": len(err_items) == 0 and len(items) > 0,
         "items": items,
@@ -592,7 +580,29 @@ def enqueue_ingest_job(
     return job_id
 
 
-def _row_to_job_dict(row: Any, *, include_items: bool = False, items: list[Any] | None = None) -> dict[str, Any]:
+def _job_usage_summary(store: EvidenceStore, job_id: str) -> tuple[float | None, bool]:
+    row = store.execute(
+        "SELECT COALESCE(SUM(cost_usd), 0.0) AS known_cost, "
+        "MAX(CASE WHEN cost_usd IS NULL THEN 1 ELSE 0 END) AS has_unknown, "
+        "COUNT(*) AS n_calls "
+        "FROM llm_usage WHERE job_id = ?",
+        (job_id,),
+    ).fetchone()
+    if row is None or int(row["n_calls"] or 0) == 0:
+        return 0.0, False
+    has_unknown = bool(row["has_unknown"])
+    known_cost = round(float(row["known_cost"] or 0.0), 8)
+    return (None if has_unknown and known_cost == 0.0 else known_cost), has_unknown
+
+
+def _row_to_job_dict(
+    row: Any,
+    *,
+    include_items: bool = False,
+    items: list[Any] | None = None,
+    cost_usd: float | None = 0.0,
+    cost_unknown: bool = False,
+) -> dict[str, Any]:
     title_by_ref: dict[str, str] = {}
     publisher_by_ref: dict[str, str] = {}
     published_by_ref: dict[str, str | None] = {}
@@ -618,6 +628,8 @@ def _row_to_job_dict(row: Any, *, include_items: bool = False, items: list[Any] 
         "cancel_requested": bool(row["cancel_requested"]),
         "max_llm_calls": row["max_llm_calls"],
         "llm_calls_used": int(row["llm_calls_used"] or 0),
+        "cost_usd": cost_usd,
+        "cost_unknown": cost_unknown,
         "created_at": row["created_at"],
         "started_at": row["started_at"],
         "finished_at": row["finished_at"],
@@ -643,7 +655,11 @@ def list_jobs(store: EvidenceStore) -> list[dict[str, Any]]:
     rows = store.execute(
         "SELECT * FROM jobs ORDER BY created_at DESC, rowid DESC"
     ).fetchall()
-    return [_row_to_job_dict(r) for r in rows]
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        cost_usd, cost_unknown = _job_usage_summary(store, r["job_id"])
+        out.append(_row_to_job_dict(r, cost_usd=cost_usd, cost_unknown=cost_unknown))
+    return out
 
 
 def get_job(store: EvidenceStore, job_id: str) -> dict[str, Any]:
@@ -654,7 +670,10 @@ def get_job(store: EvidenceStore, job_id: str) -> dict[str, Any]:
         "SELECT * FROM job_items WHERE job_id = ? ORDER BY rowid ASC",
         (job_id,),
     ).fetchall()
-    return _row_to_job_dict(row, include_items=True, items=items)
+    cost_usd, cost_unknown = _job_usage_summary(store, job_id)
+    return _row_to_job_dict(
+        row, include_items=True, items=items, cost_usd=cost_usd, cost_unknown=cost_unknown
+    )
 
 
 def cancel_job(manager: WorkspaceManager, handle: WorkspaceHandle, job_id: str) -> dict[str, Any]:
@@ -776,7 +795,18 @@ def list_workspace_documents(store: EvidenceStore) -> list[dict[str, Any]]:
             SELECT COUNT(*)
             FROM claims c
             WHERE c.version_id = dv.version_id AND c.state = 'active'
-          ) AS claim_count
+          ) AS claim_count,
+          (
+            SELECT COALESCE(SUM(u.cost_usd), 0.0)
+            FROM llm_usage u
+            WHERE u.version_id = dv.version_id AND u.cost_usd IS NOT NULL
+          ) AS cost_usd,
+          (
+            SELECT EXISTS(
+              SELECT 1 FROM llm_usage u
+              WHERE u.version_id = dv.version_id AND u.cost_usd IS NULL
+            )
+          ) AS cost_unknown
         FROM document_versions dv
         JOIN documents d ON d.document_id = dv.document_id
         LEFT JOIN dedup_clusters dc ON dc.version_id = dv.version_id
@@ -796,6 +826,8 @@ def list_workspace_documents(store: EvidenceStore) -> list[dict[str, Any]]:
             "dedup_role": r["dedup_role"] or "unclustered",
             "cluster_id": r["cluster_id"],
             "claim_count": int(r["claim_count"] or 0),
+            "cost_usd": round(float(r["cost_usd"] or 0.0), 8),
+            "cost_unknown": bool(r["cost_unknown"]),
             "status": r["run_status"] or "pending",
             "supersedes_version": r["supersedes_version"],
         }
@@ -1051,6 +1083,38 @@ class JobWorker:
                 )
                 store.commit()
 
+            def _before_llm_call(
+                _purpose: str, model_name: str, system_prompt: str, user_prompt: str
+            ) -> float:
+                max_out = int(getattr(llm, "max_tokens", 1024) or 1024)
+                wc = worst_case_call_cost_usd(
+                    model_name, system_prompt, user_prompt, max_out_tokens=max_out
+                )
+                return self.manager.reserve_budget(ws_id, model_name=model_name, worst_case_usd=wc)
+
+            def _on_llm_usage(
+                purpose: str,
+                version_id: str | None,
+                model_name: str,
+                in_tok: int,
+                out_tok: int,
+                res_tok: Any,
+            ) -> None:
+                self.manager.record_llm_usage(
+                    ws_id,
+                    store,
+                    job_id=job_id,
+                    version_id=version_id,
+                    purpose=purpose,
+                    model=model_name,
+                    in_tokens=in_tok,
+                    out_tokens=out_tok,
+                    release_reserved=float(res_tok or 0.0),
+                )
+
+            def _on_llm_abort(res_tok: Any) -> None:
+                self.manager.release_budget(ws_id, float(res_tok or 0.0))
+
             adj_calls: list[int] = []
             try:
                 batch_res = await ingest_batch(
@@ -1066,6 +1130,9 @@ class JobWorker:
                     max_llm_calls=remaining_calls,
                     cancel_check=_cancel_check,
                     on_item_done=_on_item_done,
+                    before_llm_call=_before_llm_call,
+                    on_llm_usage=_on_llm_usage,
+                    on_llm_abort=_on_llm_abort,
                     graph_lock=handle.graph_lock,
                     fail_on_item_error=False,
                 )
@@ -1082,6 +1149,9 @@ class JobWorker:
                         max_llm_calls=rem_after_extract,
                         calls_used_out=adj_calls,
                         cancel_check=_cancel_check,
+                        before_llm_call=_before_llm_call,
+                        on_llm_usage=_on_llm_usage,
+                        on_llm_abort=_on_llm_abort,
                     )
 
                 total_calls = used_after_extract + (adj_calls[0] if adj_calls else 0)
@@ -1099,6 +1169,18 @@ class JobWorker:
                         "WHERE job_id = ?",
                         (total_calls, finished_now, job_id),
                     )
+                store.commit()
+            except UnknownModelPriceError as exc:
+                finished_now = datetime.now(UTC).isoformat(timespec="seconds")
+                store.execute(
+                    "UPDATE jobs SET status = 'failed', error = ?, finished_at = ? WHERE job_id = ?",
+                    (f"unknown_model_price: {exc}", finished_now, job_id),
+                )
+                store.execute(
+                    "UPDATE job_items SET status = 'failed', error = COALESCE(error, 'unknown_model_price') "
+                    "WHERE job_id = ? AND status NOT IN ('committed', 'skipped')",
+                    (job_id,),
+                )
                 store.commit()
             except BudgetExceededError:
                 finished_now = datetime.now(UTC).isoformat(timespec="seconds")

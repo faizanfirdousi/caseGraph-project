@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -29,12 +30,20 @@ from typing import Any
 
 from dotenv import dotenv_values
 
-from casegraph.config import MissingCredentialsError, load_env
+from casegraph.config import (
+    BudgetExceededError,
+    MissingCredentialsError,
+    UnknownModelPriceError,
+    load_env,
+)
 from casegraph.graph.gateway import GatewayConfig, GraphGateway
 from casegraph.reasoning.answer import Answerer
 from casegraph.storage.cache import DiskCache
 from casegraph.storage.migrations import REGISTRY_MIGRATIONS_DIR, apply_migrations
 from casegraph.storage.sqlite import EvidenceStore
+from casegraph.workspaces.costs import compute_cost_usd
+
+log = logging.getLogger(__name__)
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,40}$")
 WORKSPACE_ID_RE = re.compile(r"^[a-f0-9]{32}$")
@@ -236,6 +245,7 @@ class WorkspaceManager:
 
         self._handles: OrderedDict[str, WorkspaceHandle] = OrderedDict()
         self._handles_lock = asyncio.Lock()
+        self._reserved_spend: dict[str, float] = {}
 
     def close_registry(self) -> None:
         with self._reg_lock:
@@ -570,6 +580,110 @@ class WorkspaceManager:
                 (workspace_id, job_id),
             )
             self._reg_conn.commit()
+
+    def reserve_budget(
+        self, workspace_id: str, *, model_name: str, worst_case_usd: float | None
+    ) -> float:
+        """Enforce spend_cap_usd before an LLM call and reserve worst-case spend."""
+        with self._reg_lock:
+            row = self._reg_conn.execute(
+                "SELECT spend_cap_usd, spent_usd FROM workspaces WHERE workspace_id = ? AND status != 'deleted'",
+                (workspace_id,),
+            ).fetchone()
+            if row is None:
+                raise WorkspaceNotFoundError(f"Workspace {workspace_id!r} not found.")
+            cap = row["spend_cap_usd"]
+            spent = float(row["spent_usd"] or 0.0)
+            if cap is None:
+                return 0.0
+            if worst_case_usd is None:
+                log.warning(
+                    "Refusing LLM call in capped workspace %s: unknown pricing for model %r",
+                    workspace_id,
+                    model_name,
+                )
+                raise UnknownModelPriceError(
+                    f"Model {model_name!r} has unknown price; capped workspace ({cap:.4f} USD) refuses to run with silent zero cost."
+                )
+            reserved = self._reserved_spend.get(workspace_id, 0.0)
+            if spent + reserved + float(worst_case_usd) > float(cap) + 1e-12:
+                raise BudgetExceededError("budget_exceeded")
+            self._reserved_spend[workspace_id] = reserved + float(worst_case_usd)
+            return float(worst_case_usd)
+
+    def release_budget(self, workspace_id: str, amount_usd: float) -> None:
+        if amount_usd <= 0:
+            return
+        with self._reg_lock:
+            cur = self._reserved_spend.get(workspace_id, 0.0)
+            nxt = max(0.0, cur - float(amount_usd))
+            if nxt == 0.0:
+                self._reserved_spend.pop(workspace_id, None)
+            else:
+                self._reserved_spend[workspace_id] = nxt
+
+    def record_llm_usage(
+        self,
+        workspace_id: str,
+        store: EvidenceStore,
+        *,
+        job_id: str | None = None,
+        version_id: str | None = None,
+        purpose: str,
+        model: str,
+        in_tokens: int,
+        out_tokens: int,
+        cost_usd: float | None = None,
+        release_reserved: float = 0.0,
+    ) -> str:
+        """Record a single LLM call in workspace `llm_usage` and update `workspaces.spent_usd` transactionally."""
+        computed = cost_usd if cost_usd is not None else compute_cost_usd(model, in_tokens, out_tokens)
+        if computed is None:
+            log.warning(
+                "LLM call cost unknown for model=%r (purpose=%s workspace=%s); stored NULL in llm_usage.",
+                model,
+                purpose,
+                workspace_id,
+            )
+        call_id = uuid.uuid4().hex
+        now = datetime.now(UTC).isoformat(timespec="seconds")
+        with self._reg_lock:
+            store.execute(
+                "INSERT INTO llm_usage"
+                "(call_id, job_id, version_id, purpose, model, in_tokens, out_tokens, cost_usd, created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                (
+                    call_id,
+                    job_id,
+                    version_id,
+                    purpose,
+                    model,
+                    max(0, int(in_tokens)),
+                    max(0, int(out_tokens)),
+                    computed,
+                    now,
+                ),
+            )
+            store.commit()
+            total_row = store.execute(
+                "SELECT COALESCE(SUM(cost_usd), 0.0) FROM llm_usage WHERE cost_usd IS NOT NULL"
+            ).fetchone()
+            total_spent = round(float(total_row[0] or 0.0), 8)
+            self._reg_conn.execute(
+                "UPDATE workspaces SET spent_usd = ?, updated_at = ? WHERE workspace_id = ?",
+                (total_spent, now, workspace_id),
+            )
+            self._reg_conn.commit()
+            if release_reserved > 0:
+                cur = self._reserved_spend.get(workspace_id, 0.0)
+                nxt = max(0.0, cur - float(release_reserved))
+                if nxt == 0.0:
+                    self._reserved_spend.pop(workspace_id, None)
+                else:
+                    self._reserved_spend[workspace_id] = nxt
+            if workspace_id in self._handles:
+                self._handles[workspace_id].meta = self.get_metadata(workspace_id)
+        return call_id
 
     async def _get_locked(self, workspace_id: str) -> WorkspaceHandle:
         meta = self.get_metadata(workspace_id)
