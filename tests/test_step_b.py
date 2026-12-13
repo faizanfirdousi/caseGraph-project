@@ -568,3 +568,4 @@ async def test_step_b_validator_rejects_fabricated_quote(tmp_path: Path) -> None
                 )
             ],
         )
+

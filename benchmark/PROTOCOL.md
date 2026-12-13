@@ -83,3 +83,4 @@ Before `--split test` is permitted to run:
 3. `benchmark/PROTOCOL.md` was committed prior to `freeze-v1`.
 4. No stub, hashing, or regex components are active (`answer_mode=llm`, semantic embedder, `extraction=llm`).
 5. No prior `test` run exists in `eval_runs` for the same `config_hash` (unless `--rerun-reason` is explicitly supplied and recorded).
+

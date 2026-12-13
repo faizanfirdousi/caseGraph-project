@@ -115,3 +115,4 @@ def append_ledger_entry(
     with path.open("a", encoding="utf-8") as handle:
         handle.write(row)
     return path
+

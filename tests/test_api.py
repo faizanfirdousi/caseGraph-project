@@ -120,3 +120,4 @@ async def test_api_endpoints_and_static_ui(tmp_path: Path) -> None:
     finally:
         await ws.gateway.__aexit__(None, None, None)
         ws.store.close()
+

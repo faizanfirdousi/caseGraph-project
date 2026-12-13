@@ -7,3 +7,4 @@ cd "$ROOT_DIR"
 exec "${PYTHON:-.venv/bin/python}" -m casegraph.evaluation.runner \
   --config benchmark/configs/eval.yaml \
   "$@"
+

@@ -90,3 +90,4 @@ def summarize_independence(store: EvidenceStore, document_ids: list[str]) -> Ind
         clusters=list(grouped.values()),
         badge=badge,
     )
+

@@ -172,3 +172,4 @@ def test_report_renders_diagnostics_separately() -> None:
     assert "Diagnostics (diagnostic, not a system — excluded from rankings)" in md
     assert "| ORACLE |" in md
     assert "| ALWAYS-ABSTAIN |" in md
+

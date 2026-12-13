@@ -141,3 +141,4 @@ def validate_fact_dict(fact: dict[str, Any], body: str, version_id: str) -> None
     """Validate raw dict fields before normalization."""
     if not fact.get("quote") or locate_quote_span(body, str(fact["quote"])) is None:
         raise ClaimValidationError(f"quote missing from body (version={version_id}): {fact.get('quote')!r}")
+
