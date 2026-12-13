@@ -8,6 +8,8 @@ import threading
 from pathlib import Path
 from typing import Any, Self
 
+from casegraph.storage.migrations import WORKSPACE_MIGRATIONS_DIR, apply_migrations
+
 SCHEMA = """
 PRAGMA journal_mode=WAL;
 PRAGMA foreign_keys=ON;
@@ -163,7 +165,7 @@ class EvidenceStore:
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(self.path, check_same_thread=check_same_thread)
         self._conn.row_factory = sqlite3.Row
-        self._conn.executescript(SCHEMA)
+        apply_migrations(self._conn, WORKSPACE_MIGRATIONS_DIR)
 
     def close(self) -> None:
         with self._lock:
