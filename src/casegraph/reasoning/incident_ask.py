@@ -7,12 +7,14 @@ from collections.abc import Callable
 from dataclasses import asdict
 from typing import Any
 
+from casegraph.config import require_api_key
+from casegraph.ingestion.extract import _strip_json_fences
 from casegraph.ingestion.validate import locate_quote_span
-from casegraph.reasoning.answer import Answerer, context_hash
+from casegraph.reasoning.answer import PROMPT, Answer, Answerer, context_hash
 from casegraph.reasoning.answerability import AnswerabilityGate
 from casegraph.reasoning.independence import summarize_independence
 from casegraph.reasoning.snapshot import claims_at_snapshot, list_snapshots
-from casegraph.reasoning.verify import verify_claims
+from casegraph.reasoning.verify import CitedClaim, verify_claims
 from casegraph.retrieval.bm25 import BM25Retriever
 from casegraph.retrieval.fusion import FusionRetriever, by_document
 from casegraph.retrieval.graph import GraphRetriever
@@ -33,6 +35,83 @@ Return a single JSON object with these exact keys:
     - "insufficient": the passages contain no relevant evidence addressing the question (set "answer" to "Insufficient information." and "claims" to []).
   "claims": list of {"text", "document_id", "quote", "published_at"} where every "quote" is copied verbatim from a passage and "document_id" matches that passage's header (empty list [] only when status is "insufficient").
   "unknowns": list of specific gaps or unconfirmed details not established by the passages."""
+
+
+def _product_llm_answer(answerer: Answerer, question: str, packed: Any) -> Answer:
+    """Invoke live product Q&A prompt with 2048-token cap and isolated DiskCache key."""
+    import litellm
+
+    key = cache_key(
+        answerer.model,
+        INCIDENT_ASK_PROMPT_VERSION,
+        question,
+        context_hash(packed.context_text),
+    )
+    cached = answerer.cache.get(key)
+    if cached is not None:
+        claims = [CitedClaim(**c) for c in cached.get("claims", []) if isinstance(c, dict)]
+        return Answer(
+            answer=cached.get("answer", ""),
+            status=cached.get("status", "insufficient"),
+            claims=claims,
+            graph_path=cached.get("graph_path", []),
+            independence=cached.get("independence"),
+            unknowns=cached.get("unknowns", []),
+            model=cached.get("model", ""),
+            cost_usd=float(cached.get("cost_usd", 0.0) or 0.0),
+            cached=True,
+        )
+
+    require_api_key(f"Answerer (mode=llm, model={answerer.model})", model=answerer.model)
+    extra = {"drop_params": True} if answerer.model.startswith("gemini/") else {}
+    resp = litellm.completion(
+        model=answerer.model,
+        messages=[
+            {"role": "system", "content": INCIDENT_ASK_PROMPT},
+            {"role": "user", "content": f"{packed.context_text}\n\nQuestion: {question}"},
+        ],
+        temperature=0,
+        max_tokens=2048,
+        response_format={"type": "json_object"},
+        **extra,
+    )
+    content = _strip_json_fences(resp.choices[0].message.content or "")
+    cost = float(getattr(resp, "_hidden_params", {}).get("response_cost", 0.0) or 0.0)
+    try:
+        data = json.loads(content)
+    except (TypeError, ValueError):
+        ans = Answer(
+            answer="Insufficient information.",
+            status="insufficient",
+            claims=[],
+            unknowns=["LLM returned unparseable JSON"],
+            model=answerer.model,
+            cost_usd=cost,
+        )
+    else:
+        claims = [
+            CitedClaim(
+                text=c.get("text", ""),
+                document_id=c.get("document_id", ""),
+                quote=c.get("quote", ""),
+                published_at=c.get("published_at"),
+            )
+            for c in data.get("claims", [])
+            if isinstance(c, dict)
+        ]
+        ans = Answer(
+            answer=str(data.get("answer", "")),
+            status=str(data.get("status", "insufficient")),
+            claims=claims,
+            graph_path=list(data.get("graph_path", [])),
+            unknowns=list(data.get("unknowns", [])),
+            model=answerer.model,
+            cost_usd=cost,
+        )
+    payload = asdict(ans)
+    payload["claims"] = [asdict(c) for c in ans.claims]
+    answerer.cache.set(key, payload, model=answerer.model)
+    return ans
 
 
 def load_incident_records(store: EvidenceStore, *, known_at: str | None = None) -> list[PassageRecord]:
@@ -134,9 +213,10 @@ async def ask_incident(
         max_documents=max_documents,
     )
 
+    use_product_prompt = answerer.mode == "llm" and getattr(answerer, "_completion_fn", None) is None
     effective_model = answerer.model if answerer.mode == "llm" else "stub"
-    ask_pv = INCIDENT_ASK_PROMPT_VERSION
-    ask_sys = INCIDENT_ASK_PROMPT
+    ask_pv = INCIDENT_ASK_PROMPT_VERSION if use_product_prompt else answerer.prompt_version
+    ask_sys = INCIDENT_ASK_PROMPT if use_product_prompt else PROMPT
     ask_ck = cache_key(
         effective_model, ask_pv, question, context_hash(packed.context_text)
     )
@@ -148,13 +228,10 @@ async def ask_incident(
         else None
     )
     try:
-        answer = answerer.answer(
-            question,
-            packed,
-            system_id="incident",
-            system_prompt=ask_sys,
-            prompt_version=ask_pv,
-        )
+        if use_product_prompt:
+            answer = _product_llm_answer(answerer, question, packed)
+        else:
+            answer = answerer.answer(question, packed, system_id="incident")
     except Exception:
         if on_llm_abort is not None and res_tok is not None:
             on_llm_abort(res_tok)
