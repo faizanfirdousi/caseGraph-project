@@ -7,12 +7,15 @@ from __future__ import annotations
 
 import json
 import os
+from bisect import bisect_right
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, Self
 
 # selfgraph is imported only here (and in scripts/gate0_probe.py for platform probes).
+import selfgraph.retrieval as _sg_retrieval
 from selfgraph import HydraDBStore, KuzuStore, SelfGraph, SyncSelfGraph
 from selfgraph.ids import entity_id as sg_entity_id
 
@@ -60,6 +63,537 @@ class RawCall:
     error: str | None = None
 
 
+_TRUNCATED_EDGES = object()
+_BULK_NODE_LIMIT = 150_000
+_BULK_EDGE_LIMIT = 200_000
+_FAST_CTX: ContextVar[_RetrievalFastCache | None] = ContextVar("casegraph_retrieval_fast_cache", default=None)
+_HOOKS_INSTALLED = False
+
+
+def _freeze_cache_key(val: Any) -> Any:
+    """Recursively turn mappings and iterables into hashable cache keys."""
+    if isinstance(val, dict):
+        return tuple(sorted((k, _freeze_cache_key(v)) for k, v in val.items()))
+    if isinstance(val, (list, tuple)):
+        return tuple(_freeze_cache_key(v) for v in val)
+    if isinstance(val, set):
+        return tuple(sorted(_freeze_cache_key(v) for v in val))
+    return val
+
+
+def _edge_id_order_key(row: dict[str, Any]) -> tuple[Any, ...]:
+    """Match KuzuStore ORDER BY r.sid, r.revision, a.id, b.id, r.etype semantics."""
+    props = row.get("props") or {}
+    sid = props.get("id")
+    rev = props.get("revision")
+    return (
+        sid is None,
+        "" if sid is None else str(sid),
+        rev is None,
+        0 if rev is None else rev,
+        row.get("from_id") or "",
+        row.get("to_id") or "",
+        row.get("type") or "",
+    )
+
+
+class _RetrievalFastCache:
+    """Instance-scoped memoization for pure CPU work during GraphGateway.retrieve."""
+
+    def __init__(self, graph: Any) -> None:
+        self.graph = graph
+        self.generation: int = 0
+        self.stem_cache: dict[str, str] = {}
+        self.token_list_cache: dict[str, list[str]] = {}
+        self.code_words_cache: dict[str, str] = {}
+        self.entity_doc_cache: dict[tuple[str, str], tuple[str, list[str]]] = {}
+        self.chunk_texts_cache: dict[str, dict[str, list[tuple[str, str, str]]]] = {}
+
+    def invalidate(self) -> None:
+        self.generation += 1
+        self.entity_doc_cache.clear()
+        self.chunk_texts_cache.clear()
+
+
+def _install_retrieval_hooks() -> None:
+    """Install lightweight ContextVar-gated memoization hooks on selfgraph.retrieval once."""
+    global _HOOKS_INSTALLED
+    if _HOOKS_INSTALLED:
+        return
+    orig_stem = _sg_retrieval.stem
+    orig_token_list = _sg_retrieval._token_list
+    orig_code_words = _sg_retrieval._code_words
+    orig_entity_doc = _sg_retrieval._entity_doc
+    orig_chunk_texts = _sg_retrieval._chunk_texts
+
+    def _fast_stem(token: str) -> str:
+        ctx = _FAST_CTX.get()
+        if ctx is None:
+            return orig_stem(token)
+        cached = ctx.stem_cache.get(token)
+        if cached is not None:
+            return cached
+        res = orig_stem(token)
+        if len(ctx.stem_cache) < 200_000:
+            ctx.stem_cache[token] = res
+        return res
+
+    def _fast_token_list(text: str) -> list[str]:
+        ctx = _FAST_CTX.get()
+        if ctx is None:
+            return orig_token_list(text)
+        cached = ctx.token_list_cache.get(text)
+        if cached is not None:
+            return cached
+        res = orig_token_list(text)
+        if len(ctx.token_list_cache) < 100_000:
+            ctx.token_list_cache[text] = res
+        return res
+
+    def _fast_code_words(text: str) -> str:
+        ctx = _FAST_CTX.get()
+        if ctx is None:
+            return orig_code_words(text)
+        cached = ctx.code_words_cache.get(text)
+        if cached is not None:
+            return cached
+        res = orig_code_words(text)
+        if len(ctx.code_words_cache) < 100_000:
+            ctx.code_words_cache[text] = res
+        return res
+
+    def _fast_entity_doc(entity: Any) -> tuple[str, list[str]]:
+        ctx = _FAST_CTX.get()
+        if ctx is None:
+            return orig_entity_doc(entity)
+        key = (getattr(entity, "namespace", ""), entity.id)
+        cached = ctx.entity_doc_cache.get(key)
+        if cached is not None:
+            return cached
+        res = orig_entity_doc(entity)
+        ctx.entity_doc_cache[key] = res
+        return res
+
+    async def _fast_chunk_texts(graph: Any, ns: str, versions: list[str]) -> dict[str, list[tuple[str, str, str]]]:
+        ctx = _FAST_CTX.get()
+        if ctx is None or graph is not ctx.graph:
+            return await orig_chunk_texts(graph, ns, versions)
+        ns_cache = ctx.chunk_texts_cache.setdefault(ns, {})
+        missing = [sv for sv in dict.fromkeys(versions) if sv not in ns_cache]
+        if missing:
+            fetched = await orig_chunk_texts(graph, ns, missing)
+            for sv in missing:
+                ns_cache[sv] = fetched.get(sv, [])
+        return {sv: ns_cache[sv] for sv in versions if sv in ns_cache}
+
+    _sg_retrieval.stem = _fast_stem
+    _sg_retrieval._token_list = _fast_token_list
+    _sg_retrieval._code_words = _fast_code_words
+    _sg_retrieval._entity_doc = _fast_entity_doc
+    _sg_retrieval._chunk_texts = _fast_chunk_texts
+    _HOOKS_INSTALLED = True
+
+
+class _CachedReadStore:
+    """Read-through store proxy that caches graph reads and clears cleanly on any write."""
+
+    def __init__(self, inner: Any, fast_cache: _RetrievalFastCache | None = None) -> None:
+        self._inner = inner
+        self._fast_cache = fast_cache
+        self._nodes_by_id: dict[tuple[str, str, str], dict[str, Any] | None] = {}
+        self._full_nodes: dict[tuple[str, str], tuple[list[dict[str, Any]], list[str]]] = {}
+        self._full_node_field_index: dict[tuple[str, str, str], dict[str, list[int]]] = {}
+        self._full_nodes_overflow: set[tuple[str, str]] = set()
+        self._node_queries: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+        self._edges_by_endpoint: dict[tuple[Any, ...], dict[str, Any]] = {}
+        self._edge_bulk_complete: set[tuple[Any, ...]] = set()
+        self._edge_bulk_overflow: set[tuple[Any, ...]] = set()
+        self._edge_queries: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+
+    def invalidate(self) -> None:
+        self._nodes_by_id.clear()
+        self._full_nodes.clear()
+        self._full_node_field_index.clear()
+        self._full_nodes_overflow.clear()
+        self._node_queries.clear()
+        self._edges_by_endpoint.clear()
+        self._edge_bulk_complete.clear()
+        self._edge_bulk_overflow.clear()
+        self._edge_queries.clear()
+        if self._fast_cache is not None:
+            self._fast_cache.invalidate()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    async def _ensure_full_nodes(
+        self, ns: str, label: str
+    ) -> tuple[list[dict[str, Any]], list[str]] | None:
+        full = self._full_nodes.get((ns, label))
+        if full is not None:
+            return full
+        if (ns, label) in self._full_nodes_overflow:
+            return None
+        all_rows = await self._inner.match_nodes(
+            ns,
+            label,
+            order_by="id",
+            skip=0,
+            limit=_BULK_NODE_LIMIT,
+        )
+        if len(all_rows) < _BULK_NODE_LIMIT:
+            ids_index = [row["id"] for row in all_rows]
+            full = (all_rows, ids_index)
+            self._full_nodes[(ns, label)] = full
+            for row in all_rows:
+                self._nodes_by_id[(ns, label, row["id"])] = row
+            return full
+        self._full_nodes_overflow.add((ns, label))
+        return None
+
+    async def match_nodes(
+        self,
+        ns: str,
+        label: str,
+        *,
+        equals: dict[str, Any] | None = None,
+        any_of: dict[str, Any] | None = None,
+        order_by: str = "id",
+        skip: int = 0,
+        limit: int = 1000,
+        id_gt: str | None = None,
+    ) -> list[dict[str, Any]]:
+        if not equals and order_by == "id" and (ns, label) not in self._full_nodes_overflow:
+            should_preload = (any_of is None and skip == 0 and limit >= 50) or (
+                any_of is not None
+                and len(any_of) == 1
+                and label in ("Evidence", "SourceVersion", "Chunk", "Entity", "DecisionStep")
+            )
+            if should_preload or (ns, label) in self._full_nodes:
+                full = await self._ensure_full_nodes(ns, label)
+                if full is not None:
+                    all_rows, ids_index = full
+                    if any_of is None:
+                        start = bisect_right(ids_index, id_gt) if id_gt is not None else 0
+                        return all_rows[start + skip : start + skip + limit]
+                    if len(any_of) == 1:
+                        field_name, raw_vals = next(iter(any_of.items()))
+                        if not raw_vals:
+                            return []
+                        if all(isinstance(v, str) for v in raw_vals):
+                            if field_name == "id":
+                                unique_vals = sorted(dict.fromkeys(raw_vals))
+                                if id_gt is not None:
+                                    unique_vals = [v for v in unique_vals if v > id_gt]
+                                matched = [
+                                    self._nodes_by_id[(ns, label, nid)]
+                                    for nid in unique_vals
+                                    if self._nodes_by_id.get((ns, label, nid)) is not None
+                                ]
+                                return matched[skip : skip + limit]  # type: ignore[return-value]
+                            idx_key = (ns, label, field_name)
+                            field_index = self._full_node_field_index.get(idx_key)
+                            if field_index is None:
+                                field_index = {}
+                                for pos, row in enumerate(all_rows):
+                                    rv = row.get(field_name)
+                                    if isinstance(rv, str):
+                                        field_index.setdefault(rv, []).append(pos)
+                                self._full_node_field_index[idx_key] = field_index
+                            positions: list[int] = []
+                            for val in dict.fromkeys(raw_vals):
+                                positions.extend(field_index.get(val, ()))
+                            positions.sort()
+                            if id_gt is not None:
+                                positions = [p for p in positions if ids_index[p] > id_gt]
+                            return [all_rows[p] for p in positions[skip : skip + limit]]
+
+        if (
+            any_of is not None
+            and len(any_of) == 1
+            and "id" in any_of
+            and not equals
+            and order_by == "id"
+            and skip == 0
+            and id_gt is None
+        ):
+            raw_ids = list(dict.fromkeys(any_of["id"]))
+            if not raw_ids:
+                return []
+            if (ns, label) in self._full_nodes:
+                return [
+                    self._nodes_by_id[(ns, label, nid)]
+                    for nid in sorted(raw_ids)
+                    if self._nodes_by_id.get((ns, label, nid)) is not None
+                ][:limit]  # type: ignore[return-value]
+            missing = [nid for nid in raw_ids if (ns, label, nid) not in self._nodes_by_id]
+            if missing:
+                fetched = await self._inner.match_nodes(
+                    ns,
+                    label,
+                    any_of={"id": missing},
+                    order_by="id",
+                    skip=0,
+                    limit=max(len(missing), limit),
+                )
+                found_ids = set()
+                for row in fetched:
+                    nid = row["id"]
+                    found_ids.add(nid)
+                    self._nodes_by_id[(ns, label, nid)] = row
+                for nid in missing:
+                    if nid not in found_ids:
+                        self._nodes_by_id[(ns, label, nid)] = None
+            out = [
+                self._nodes_by_id[(ns, label, nid)]
+                for nid in sorted(raw_ids)
+                if self._nodes_by_id.get((ns, label, nid)) is not None
+            ]
+            return out[:limit]  # type: ignore[return-value]
+
+        key = (
+            ns,
+            label,
+            _freeze_cache_key(equals),
+            _freeze_cache_key(any_of),
+            order_by,
+            skip,
+            limit,
+            id_gt,
+        )
+        cached = self._node_queries.get(key)
+        if cached is not None:
+            return cached
+        rows = await self._inner.match_nodes(
+            ns,
+            label,
+            equals=equals,
+            any_of=any_of,
+            order_by=order_by,
+            skip=skip,
+            limit=limit,
+            id_gt=id_gt,
+        )
+        self._node_queries[key] = rows
+        return rows
+
+    async def _exact_match_edges(
+        self,
+        ns: str,
+        *,
+        from_label: str,
+        to_label: str | None = None,
+        type: str | None = None,
+        from_id: str | None = None,
+        to_id: str | None = None,
+        from_in: list[str] | None = None,
+        to_in: list[str] | None = None,
+        current_only: bool = False,
+        equals: dict[str, Any] | None = None,
+        order_by: str = "id",
+        skip: int = 0,
+        limit: int = 1000,
+        id_gt: str | None = None,
+    ) -> list[dict[str, Any]]:
+        key = (
+            ns,
+            from_label,
+            to_label,
+            type,
+            from_id,
+            to_id,
+            _freeze_cache_key(from_in),
+            _freeze_cache_key(to_in),
+            current_only,
+            _freeze_cache_key(equals),
+            order_by,
+            skip,
+            limit,
+            id_gt,
+        )
+        cached = self._edge_queries.get(key)
+        if cached is not None:
+            return cached
+        rows = await self._inner.match_edges(
+            ns,
+            from_label=from_label,
+            to_label=to_label,
+            type=type,
+            from_id=from_id,
+            to_id=to_id,
+            from_in=from_in,
+            to_in=to_in,
+            current_only=current_only,
+            equals=equals,
+            order_by=order_by,
+            skip=skip,
+            limit=limit,
+            id_gt=id_gt,
+        )
+        self._edge_queries[key] = rows
+        return rows
+
+    async def match_edges(
+        self,
+        ns: str,
+        *,
+        from_label: str,
+        to_label: str | None = None,
+        type: str | None = None,
+        from_id: str | None = None,
+        to_id: str | None = None,
+        from_in: list[str] | None = None,
+        to_in: list[str] | None = None,
+        current_only: bool = False,
+        equals: dict[str, Any] | None = None,
+        order_by: str = "id",
+        skip: int = 0,
+        limit: int = 1000,
+        id_gt: str | None = None,
+    ) -> list[dict[str, Any]]:
+        if (
+            (from_in is not None) ^ (to_in is not None)
+            and from_id is None
+            and to_id is None
+            and not equals
+            and order_by == "id"
+            and id_gt is None
+        ):
+            side = "from_in" if from_in is not None else "to_in"
+            row_key = "from_id" if side == "from_in" else "to_id"
+            ids = list(dict.fromkeys(from_in if side == "from_in" else to_in))
+            if not ids:
+                return []
+            scope = (ns, from_label, to_label, type, current_only, side)
+            bulk_key = (ns, from_label, to_label, type, current_only)
+            ep_map = self._edges_by_endpoint.setdefault(scope, {})
+            if bulk_key not in self._edge_bulk_complete and bulk_key not in self._edge_bulk_overflow:
+                all_edges = await self._inner.match_edges(
+                    ns,
+                    from_label=from_label,
+                    to_label=to_label,
+                    type=type,
+                    current_only=current_only,
+                    order_by="id",
+                    skip=0,
+                    limit=_BULK_EDGE_LIMIT,
+                )
+                if len(all_edges) < _BULK_EDGE_LIMIT:
+                    out_map = self._edges_by_endpoint.setdefault((*bulk_key, "from_in"), {})
+                    in_map = self._edges_by_endpoint.setdefault((*bulk_key, "to_in"), {})
+                    for row in all_edges:
+                        out_map.setdefault(row["from_id"], []).append(row)
+                        in_map.setdefault(row["to_id"], []).append(row)
+                    self._edge_bulk_complete.add(bulk_key)
+                else:
+                    self._edge_bulk_overflow.add(bulk_key)
+            if bulk_key in self._edge_bulk_complete:
+                combined = [row for eid in ids for row in ep_map.get(eid, ())]
+                combined.sort(key=_edge_id_order_key)
+                return combined[skip : skip + limit]
+            if skip == 0 and not any(ep_map.get(eid) is _TRUNCATED_EDGES for eid in ids):
+                missing = [eid for eid in ids if eid not in ep_map]
+                if missing:
+                    fetched = await self._inner.match_edges(
+                        ns,
+                        from_label=from_label,
+                        to_label=to_label,
+                        type=type,
+                        current_only=current_only,
+                        order_by="id",
+                        skip=0,
+                        limit=limit,
+                        **{side: missing},
+                    )
+                    if len(fetched) >= limit:
+                        if len(missing) == 1:
+                            ep_map[missing[0]] = _TRUNCATED_EDGES
+                        return await self._exact_match_edges(
+                            ns,
+                            from_label=from_label,
+                            to_label=to_label,
+                            type=type,
+                            from_id=from_id,
+                            to_id=to_id,
+                            from_in=from_in,
+                            to_in=to_in,
+                            current_only=current_only,
+                            equals=equals,
+                            order_by=order_by,
+                            skip=skip,
+                            limit=limit,
+                            id_gt=id_gt,
+                        )
+                    grouped: dict[str, list[dict[str, Any]]] = {eid: [] for eid in missing}
+                    for row in fetched:
+                        grouped[row[row_key]].append(row)
+                    ep_map.update(grouped)
+                combined = [row for eid in ids for row in ep_map[eid]]
+                if len(combined) < limit:
+                    combined.sort(key=_edge_id_order_key)
+                    return combined
+        return await self._exact_match_edges(
+            ns,
+            from_label=from_label,
+            to_label=to_label,
+            type=type,
+            from_id=from_id,
+            to_id=to_id,
+            from_in=from_in,
+            to_in=to_in,
+            current_only=current_only,
+            equals=equals,
+            order_by=order_by,
+            skip=skip,
+            limit=limit,
+            id_gt=id_gt,
+        )
+
+    async def upsert_node(self, *args: Any, **kwargs: Any) -> Any:
+        self.invalidate()
+        return await self._inner.upsert_node(*args, **kwargs)
+
+    async def upsert_nodes(self, *args: Any, **kwargs: Any) -> Any:
+        self.invalidate()
+        return await self._inner.upsert_nodes(*args, **kwargs)
+
+    async def delete_node(self, *args: Any, **kwargs: Any) -> Any:
+        self.invalidate()
+        return await self._inner.delete_node(*args, **kwargs)
+
+    async def delete_nodes(self, *args: Any, **kwargs: Any) -> Any:
+        self.invalidate()
+        return await self._inner.delete_nodes(*args, **kwargs)
+
+    async def delete_nodes_by(self, *args: Any, **kwargs: Any) -> Any:
+        self.invalidate()
+        return await self._inner.delete_nodes_by(*args, **kwargs)
+
+    async def create_edge(self, *args: Any, **kwargs: Any) -> Any:
+        self.invalidate()
+        return await self._inner.create_edge(*args, **kwargs)
+
+    async def create_edges(self, *args: Any, **kwargs: Any) -> Any:
+        self.invalidate()
+        return await self._inner.create_edges(*args, **kwargs)
+
+    async def update_current_edge(self, *args: Any, **kwargs: Any) -> Any:
+        self.invalidate()
+        return await self._inner.update_current_edge(*args, **kwargs)
+
+    async def delete_edges(self, *args: Any, **kwargs: Any) -> Any:
+        self.invalidate()
+        return await self._inner.delete_edges(*args, **kwargs)
+
+    async def delete_edges_touching_by_type(self, *args: Any, **kwargs: Any) -> Any:
+        self.invalidate()
+        return await self._inner.delete_edges_touching_by_type(*args, **kwargs)
+
+    async def run_cypher(self, *args: Any, **kwargs: Any) -> Any:
+        self.invalidate()
+        return await self._inner.run_cypher(*args, **kwargs)
+
+
 @dataclass
 class GraphGateway:
     """Thin async façade over SelfGraph."""
@@ -67,6 +601,8 @@ class GraphGateway:
     config: GatewayConfig
     _graph: Any = field(default=None, repr=False)
     _raw: list[RawCall] = field(default_factory=list, repr=False)
+    _fast_cache: _RetrievalFastCache | None = field(default=None, repr=False)
+    _cached_store: _CachedReadStore | None = field(default=None, repr=False)
 
     @classmethod
     def from_eval_yaml(
@@ -137,7 +673,14 @@ class GraphGateway:
                 "preferences": {"enabled": False},
                 "decisions": {"enabled": False},
             }
-        self._graph = SelfGraph(self._make_store(), **kwargs)
+        _install_retrieval_hooks()
+        raw_store = self._make_store()
+        fast_cache = _RetrievalFastCache(None)
+        cached_store = _CachedReadStore(raw_store, fast_cache=fast_cache)
+        self._graph = SelfGraph(cached_store, **kwargs)
+        fast_cache.graph = self._graph
+        self._fast_cache = fast_cache
+        self._cached_store = cached_store
         await self._graph.__aenter__()
         return self
 
@@ -145,6 +688,17 @@ class GraphGateway:
         if self._graph is not None:
             await self._graph.__aexit__(*exc)
             self._graph = None
+        if self._cached_store is not None:
+            self._cached_store.invalidate()
+            self._cached_store = None
+        self._fast_cache = None
+
+    def invalidate_read_cache(self) -> None:
+        """Clear cached read state (called automatically after writes)."""
+        if self._cached_store is not None:
+            self._cached_store.invalidate()
+        elif self._fast_cache is not None:
+            self._fast_cache.invalidate()
 
     @property
     def graph(self) -> Any:
@@ -232,6 +786,7 @@ class GraphGateway:
             **{k: v for k, v in kwargs.items() if k != "facts"},
         }
         try:
+            self.invalidate_read_cache()
             result = await self.graph.insert.text(
                 text,
                 source_id=source_id,
@@ -256,6 +811,7 @@ class GraphGateway:
     ) -> Any:
         args = {"source_id": source_id, "event_time": event_time, "relation_count": len(facts.get("relations") or [])}
         try:
+            self.invalidate_read_cache()
             result = await self.graph.insert.facts(facts, source_id=source_id, event_time=event_time, **kwargs)
             self._record("insert.facts", args, result)
             return result
@@ -290,19 +846,24 @@ class GraphGateway:
             "strategy": strategy,
         }
         try:
-            result = await self.graph.retrieve(
-                query,
-                entity_ids=entity_ids,
-                depth=depth,
-                k=k,
-                max_nodes=max_nodes,
-                budget_tokens=budget_tokens,
-                as_of=as_of,
-                known_at=known_at,
-                numbered=numbered,
-                strategy=strategy,
-                **kwargs,
-            )
+            token = _FAST_CTX.set(self._fast_cache) if self._fast_cache is not None else None
+            try:
+                result = await self.graph.retrieve(
+                    query,
+                    entity_ids=entity_ids,
+                    depth=depth,
+                    k=k,
+                    max_nodes=max_nodes,
+                    budget_tokens=budget_tokens,
+                    as_of=as_of,
+                    known_at=known_at,
+                    numbered=numbered,
+                    strategy=strategy,
+                    **kwargs,
+                )
+            finally:
+                if token is not None:
+                    _FAST_CTX.reset(token)
             self._record("retrieve", args, result)
             return result
         except Exception as exc:
@@ -336,6 +897,7 @@ class GraphGateway:
         return result
 
     async def certify(self, relation_id: str, *, by: str) -> Any:
+        self.invalidate_read_cache()
         result = await self.graph.relations.certify(relation_id, by=by)
         self._record("relations.certify", {"id": relation_id, "by": by}, result)
         return result
