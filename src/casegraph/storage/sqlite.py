@@ -165,7 +165,7 @@ class EvidenceStore:
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(self.path, check_same_thread=check_same_thread)
         self._conn.row_factory = sqlite3.Row
-        apply_migrations(self._conn, WORKSPACE_MIGRATIONS_DIR)
+        apply_migrations(self._conn, WORKSPACE_MIGRATIONS_DIR, db_path=self.path)
 
     def close(self) -> None:
         with self._lock:

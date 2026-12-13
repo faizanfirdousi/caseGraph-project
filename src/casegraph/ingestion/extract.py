@@ -11,7 +11,9 @@ import asyncio
 import hashlib
 import json
 import os
+import random
 import re
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -111,32 +113,68 @@ class JSONLLMClient(Protocol):
         ...
 
 
-class LitellmJSONClient:
-    """Production JSON LLM client via litellm (temperature 0; requires OPENAI_API_KEY)."""
+def _is_retryable_llm_error(exc: Exception) -> bool:
+    """Return True for HTTP 429 rate-limit or 5xx transient server errors."""
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        resp = getattr(exc, "response", None)
+        status = getattr(resp, "status_code", None)
+    if isinstance(status, int):
+        return status == 429 or 500 <= status < 600
+    cls_name = type(exc).__name__.lower()
+    return any(tok in cls_name for tok in ("ratelimit", "internalserver", "serviceunavailable", "badgateway"))
 
-    def __init__(self, model: str = "gpt-4o-mini", *, max_tokens: int = 1024) -> None:
+
+class LitellmJSONClient:
+    """Production JSON LLM client via litellm (temperature 0; requires API key, no stub fallback)."""
+
+    def __init__(
+        self,
+        model: str = "gpt-4o-mini",
+        *,
+        max_tokens: int = 1024,
+        max_attempts: int = 4,
+        base_delay: float = 0.5,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        jitter_fn: Callable[[], float] = random.random,
+    ) -> None:
         require_api_key(f"LitellmJSONClient ({model})", model=model)
         self.model = model
         self.max_tokens = max_tokens
+        self.max_attempts = max(1, int(max_attempts))
+        self.base_delay = float(base_delay)
+        self._sleep = sleep_fn
+        self._jitter = jitter_fn
 
     def complete_json(self, *, system: str, user: str) -> dict[str, Any]:
         import litellm
 
         require_api_key(f"LitellmJSONClient ({self.model})", model=self.model)
-        resp = litellm.completion(
-            model=self.model,
-            messages=[
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
-            temperature=0,
-            max_tokens=self.max_tokens,
-            response_format={"type": "json_object"},
-        )
-        raw = (resp.choices[0].message.content or "").strip()
-        if raw.startswith("```"):
-            raw = raw.strip("`").removeprefix("json").strip()
-        return json.loads(raw)
+        last_exc: Exception | None = None
+        for attempt in range(1, self.max_attempts + 1):
+            try:
+                resp = litellm.completion(
+                    model=self.model,
+                    messages=[
+                        {"role": "system", "content": system},
+                        {"role": "user", "content": user},
+                    ],
+                    temperature=0,
+                    max_tokens=self.max_tokens,
+                    response_format={"type": "json_object"},
+                )
+                raw = (resp.choices[0].message.content or "").strip()
+                if raw.startswith("```"):
+                    raw = raw.strip("`").removeprefix("json").strip()
+                return json.loads(raw)
+            except Exception as exc:
+                last_exc = exc
+                if attempt >= self.max_attempts or not _is_retryable_llm_error(exc):
+                    raise
+                delay = self.base_delay * (2 ** (attempt - 1)) * (0.5 + 0.5 * self._jitter())
+                self._sleep(delay)
+        assert last_exc is not None
+        raise last_exc
 
 
 def normalize_slot_value(slot_type: str, value_raw: str) -> str:

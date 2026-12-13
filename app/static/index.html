@@ -259,8 +259,24 @@
     let jobPollTimer = null;
     let activeJobId = null;
 
-    function esc(s) {
-      return String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+    function el(tag, attrs, ...children) {
+      const node = document.createElement(tag);
+      if (attrs && typeof attrs === "object") {
+        for (const [k, v] of Object.entries(attrs)) {
+          if (v === null || v === undefined || v === false) continue;
+          if (k === "className") node.className = String(v);
+          else if (k === "textContent") node.textContent = String(v);
+          else if (k === "value") node.value = String(v);
+          else if (k === "style" && typeof v === "object") Object.assign(node.style, v);
+          else if (k.startsWith("on") && typeof v === "function") node.addEventListener(k.slice(2).toLowerCase(), v);
+          else node.setAttribute(k, v === true ? "" : String(v));
+        }
+      }
+      for (const ch of children.flat(Infinity)) {
+        if (ch === null || ch === undefined || ch === false) continue;
+        node.appendChild(typeof ch === "string" || typeof ch === "number" ? document.createTextNode(String(ch)) : ch);
+      }
+      return node;
     }
 
     function wsFromHash() {
@@ -305,7 +321,7 @@
       const data = await (await fetch("/workspaces")).json();
       workspacesList = data.workspaces || [];
       const sel = document.getElementById("ws-select");
-      sel.innerHTML = "";
+      sel.replaceChildren();
       workspacesList.forEach(w => {
         sel.add(new Option(`${w.name} (${w.slug})`, w.workspace_id));
       });
@@ -365,9 +381,9 @@
       const snapSel = document.getElementById("snap-select");
       const sinceSel = document.getElementById("diff-since");
       const untilSel = document.getElementById("diff-until");
-      snapSel.innerHTML = '<option value="">Latest snapshot</option>';
-      sinceSel.innerHTML = "";
-      untilSel.innerHTML = "";
+      snapSel.replaceChildren(new Option("Latest snapshot", ""));
+      sinceSel.replaceChildren();
+      untilSel.replaceChildren();
       snaps.forEach((s, idx) => {
         const label = `${s.known_at} (${s.n_documents} docs, ${s.n_claims} claims)`;
         snapSel.add(new Option(label, s.known_at));
@@ -377,7 +393,7 @@
         if (idx === snaps.length - 1) untilSel.value = s.known_at;
       });
 
-      document.getElementById("ask-result").innerHTML = "";
+      document.getElementById("ask-result").replaceChildren();
       renderDocuments(docs);
       await runDiff();
       await loadDiscrepancies();
@@ -394,49 +410,46 @@
       document.getElementById("docs-count-meta").textContent = `${docs.length} version(s)`;
       const wrap = document.getElementById("docs-table-wrap");
       if (!docs.length) {
-        wrap.innerHTML = `<div class="meta">No documents in this workspace yet.</div>`;
+        wrap.replaceChildren(el("div", { className: "meta" }, "No documents in this workspace yet."));
         return;
       }
-      wrap.innerHTML = `
-        <table>
-          <thead>
-            <tr>
-              <th>Title</th>
-              <th>Publisher</th>
-              <th>Published</th>
-              <th>Batch (known_at)</th>
-              <th>Dedup</th>
-              <th>Claims</th>
-              <th>Status</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${docs.map(d => {
-              const roleBadge = d.dedup_role === "origin"
-                ? `<span class="badge ok">origin</span>`
-                : d.dedup_role === "derived"
-                  ? `<span class="badge dup">derived</span>`
-                  : `<span class="badge">unclustered</span>`;
-              const clusterLabel = d.cluster_id ? ` <span class="meta">${esc(String(d.cluster_id).slice(0, 8))}</span>` : "";
-              const stClass = d.status === "committed" ? "supported" : d.status === "failed" ? "insufficient" : "partially_supported";
-              return `
-                <tr>
-                  <td>
-                    <div><strong>${esc(d.title)}</strong></div>
-                    <div class="meta">${esc(d.canonical_url || d.version_id.slice(0, 12))}</div>
-                  </td>
-                  <td>${esc(d.publisher)}</td>
-                  <td class="meta">${esc(d.published_at || "—")}</td>
-                  <td class="meta">${esc(d.known_at || "—")}</td>
-                  <td>${roleBadge}${clusterLabel}</td>
-                  <td>${esc(d.claim_count)}</td>
-                  <td><span class="badge ${stClass}">${esc(d.status)}</span></td>
-                </tr>
-              `;
-            }).join("")}
-          </tbody>
-        </table>
-      `;
+      const tbody = el(
+        "tbody",
+        null,
+        docs.map(d => {
+          const roleClass = d.dedup_role === "origin" ? "ok" : d.dedup_role === "derived" ? "dup" : "";
+          const stClass = d.status === "committed" ? "supported" : d.status === "failed" ? "insufficient" : "partially_supported";
+          return el("tr", null, [
+            el("td", null, [
+              el("div", null, el("strong", null, d.title || "")),
+              el("div", { className: "meta" }, d.canonical_url || String(d.version_id || "").slice(0, 12)),
+            ]),
+            el("td", null, d.publisher || ""),
+            el("td", { className: "meta" }, d.published_at || "—"),
+            el("td", { className: "meta" }, d.known_at || "—"),
+            el("td", null, [
+              el("span", { className: `badge ${roleClass}`.trim() }, d.dedup_role || "unclustered"),
+              d.cluster_id ? el("span", { className: "meta" }, ` ${String(d.cluster_id).slice(0, 8)}`) : null,
+            ]),
+            el("td", null, String(d.claim_count ?? 0)),
+            el("td", null, el("span", { className: `badge ${stClass}` }, d.status || "")),
+          ]);
+        })
+      );
+      wrap.replaceChildren(
+        el("table", null, [
+          el("thead", null, el("tr", null, [
+            el("th", null, "Title"),
+            el("th", null, "Publisher"),
+            el("th", null, "Published"),
+            el("th", null, "Batch (known_at)"),
+            el("th", null, "Dedup"),
+            el("th", null, "Claims"),
+            el("th", null, "Status"),
+          ])),
+          tbody,
+        ])
+      );
     }
 
     async function loadDocuments() {
@@ -451,7 +464,7 @@
       const known_at = document.getElementById("snap-select").value || null;
       const as_of = document.getElementById("asof-input").value.trim() || null;
       const box = document.getElementById("ask-result");
-      box.innerHTML = `<div class="card">Running retrieval &amp; citation verifier...</div>`;
+      box.replaceChildren(el("div", { className: "card" }, "Running retrieval & citation verifier..."));
       const res = await fetch(wsPath("/ask"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -459,44 +472,57 @@
       });
       const data = await res.json();
       if (!res.ok) {
-        box.innerHTML = `<div class="card" style="color:var(--bad);">${esc(data.detail || "Request failed")}</div>`;
+        const msg = typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail || "Request failed");
+        box.replaceChildren(el("div", { className: "card", style: { color: "var(--bad)" } }, msg));
         return;
       }
       const sig = data.confidence_signals || {};
-      const claimsHtml = (data.claims || []).map(c => `
-        <div class="quote-box">
-          <div class="meta">${esc(c.document_id.slice(0, 12))} · ${esc(c.published_at || "?")} · <strong style="color:var(--ok)">VERIFIED QUOTE</strong></div>
-          <div><strong>${esc(c.text)}</strong></div>
-          <div><mark>${esc(c.quote)}</mark></div>
-        </div>
-      `).join("") || `<div class="meta" style="margin-top:8px;">No verified quotes emitted.</div>`;
+      const claimsNodes = (data.claims || []).map(c =>
+        el("div", { className: "quote-box" }, [
+          el("div", { className: "meta" }, [
+            `${String(c.document_id || "").slice(0, 12)} · ${c.published_at || "?"} · `,
+            el("strong", { style: { color: "var(--ok)" } }, "VERIFIED QUOTE"),
+          ]),
+          el("div", null, el("strong", null, c.text || "")),
+          el("div", null, el("mark", null, c.quote || "")),
+        ])
+      );
+      if (!claimsNodes.length) {
+        claimsNodes.push(el("div", { className: "meta", style: { marginTop: "8px" } }, "No verified quotes emitted."));
+      }
 
-      const unknownsHtml = (data.unknowns || []).length
-        ? `<div style="margin-top:10px;"><strong>Unknowns:</strong><ul>${data.unknowns.map(u => `<li>${esc(u)}</li>`).join("")}</ul></div>`
-        : "";
+      const unknownsNode = (data.unknowns || []).length
+        ? el("div", { style: { marginTop: "10px" } }, [
+            el("strong", null, "Unknowns:"),
+            el("ul", null, data.unknowns.map(u => el("li", null, u))),
+          ])
+        : null;
 
-      const brokenHtml = data.broken_chain
-        ? `<div class="quote-box" style="border-left-color:var(--bad);"><strong>Broken evidence chain:</strong> ${esc(data.broken_chain.reason)} (missing: ${esc((data.broken_chain.ungrounded_terms || []).join(", "))})</div>`
-        : "";
+      const brokenNode = data.broken_chain
+        ? el("div", { className: "quote-box", style: { borderLeftColor: "var(--bad)" } }, [
+            el("strong", null, "Broken evidence chain: "),
+            `${data.broken_chain.reason || ""} (missing: ${(data.broken_chain.ungrounded_terms || []).join(", ")})`,
+          ])
+        : null;
 
-      box.innerHTML = `
-        <div class="card">
-          <div class="row" style="justify-content:space-between;">
-            <span class="badge ${esc(data.status)}">${esc(data.status)}</span>
-            <span class="badge indep">${esc((data.independence || {}).badge || "")}</span>
-          </div>
-          <h2 style="margin:12px 0 6px;">${esc(data.answer)}</h2>
-          <div class="grid4">
-            <div class="signal"><strong>Retrieval</strong>${esc(sig.retrieval?.documents_packed ?? 0)} docs · top=${esc(sig.retrieval?.top_score ?? 0)}</div>
-            <div class="signal"><strong>Extraction</strong>mean conf=${esc(sig.extraction?.mean_confidence ?? "n/a")}</div>
-            <div class="signal"><strong>Source Independence</strong>${esc(sig.source?.articles ?? 0)} articles / ${esc(sig.source?.independent_clusters ?? 0)} clusters</div>
-            <div class="signal"><strong>Quote Support</strong>${esc(sig.support?.verified_claims ?? 0)} verified / ${esc(sig.support?.rejected_claims ?? 0)} rejected</div>
-          </div>
-          ${brokenHtml}
-          <div><strong>Verified Citations</strong>${claimsHtml}</div>
-          ${unknownsHtml}
-        </div>
-      `;
+      box.replaceChildren(
+        el("div", { className: "card" }, [
+          el("div", { className: "row", style: { justifyContent: "space-between" } }, [
+            el("span", { className: `badge ${data.status || ""}` }, data.status || ""),
+            el("span", { className: "badge indep" }, (data.independence || {}).badge || ""),
+          ]),
+          el("h2", { style: { margin: "12px 0 6px" } }, data.answer || ""),
+          el("div", { className: "grid4" }, [
+            el("div", { className: "signal" }, [el("strong", null, "Retrieval"), `${sig.retrieval?.documents_packed ?? 0} docs · top=${sig.retrieval?.top_score ?? 0}`]),
+            el("div", { className: "signal" }, [el("strong", null, "Extraction"), `mean conf=${sig.extraction?.mean_confidence ?? "n/a"}`]),
+            el("div", { className: "signal" }, [el("strong", null, "Source Independence"), `${sig.source?.articles ?? 0} articles / ${sig.source?.independent_clusters ?? 0} clusters`]),
+            el("div", { className: "signal" }, [el("strong", null, "Quote Support"), `${sig.support?.verified_claims ?? 0} verified / ${sig.support?.rejected_claims ?? 0} rejected`]),
+          ]),
+          brokenNode,
+          el("div", null, [el("strong", null, "Verified Citations"), ...claimsNodes]),
+          unknownsNode,
+        ])
+      );
     }
 
     async function runDiff() {
@@ -504,69 +530,88 @@
       const until = document.getElementById("diff-until").value;
       const out = document.getElementById("diff-result");
       if (!currentWsId || !since || !until) {
-        out.innerHTML = `<div class="card meta">No snapshots committed in this workspace yet.</div>`;
+        out.replaceChildren(el("div", { className: "card meta" }, "No snapshots committed in this workspace yet."));
         return;
       }
       const res = await fetch(wsPath(`/diff?since=${encodeURIComponent(since)}&until=${encodeURIComponent(until)}`));
       const d = await res.json();
-      const added = (d.added || []).map(c =>
-        `<div class="quote-box" style="border-left-color:var(--ok);"><strong>${esc(c.subject_id)} · ${esc(c.predicate)}</strong> = ${esc(c.value_raw)} <span class="badge">${esc(c.review_status || "unreviewed")}</span><div class="meta">Attributed to ${esc(c.attributed_to || c.publisher)} — "${esc(c.quote)}"</div></div>`
-      ).join("") || `<div class="meta">None</div>`;
-      const retired = (d.retired || []).map(c =>
-        `<div class="quote-box" style="border-left-color:var(--muted);">${esc(c.subject_id)} · ${esc(c.predicate)} = ${esc(c.value_raw)} <span class="badge">${esc(c.review_status || "unreviewed")}</span></div>`
-      ).join("") || `<div class="meta">None</div>`;
-      out.innerHTML = `
-        <div class="card">
-          <h3>Added claims (${(d.added || []).length})</h3>${added}
-          <h3 style="margin-top:16px;">Retired claims (${(d.retired || []).length})</h3>${retired}
-        </div>
-      `;
+      const addedNodes = (d.added || []).map(c =>
+        el("div", { className: "quote-box", style: { borderLeftColor: "var(--ok)" } }, [
+          el("strong", null, `${c.subject_id || ""} · ${c.predicate || ""}`),
+          ` = ${c.value_raw || ""} `,
+          el("span", { className: "badge" }, c.review_status || "unreviewed"),
+          el("div", { className: "meta" }, `Attributed to ${c.attributed_to || c.publisher || "unknown"} — "${c.quote || ""}"`),
+        ])
+      );
+      if (!addedNodes.length) addedNodes.push(el("div", { className: "meta" }, "None"));
+
+      const retiredNodes = (d.retired || []).map(c =>
+        el("div", { className: "quote-box", style: { borderLeftColor: "var(--muted)" } }, [
+          `${c.subject_id || ""} · ${c.predicate || ""} = ${c.value_raw || ""} `,
+          el("span", { className: "badge" }, c.review_status || "unreviewed"),
+        ])
+      );
+      if (!retiredNodes.length) retiredNodes.push(el("div", { className: "meta" }, "None"));
+
+      out.replaceChildren(
+        el("div", { className: "card" }, [
+          el("h3", null, `Added claims (${(d.added || []).length})`),
+          ...addedNodes,
+          el("h3", { style: { marginTop: "16px" } }, `Retired claims (${(d.retired || []).length})`),
+          ...retiredNodes,
+        ])
+      );
     }
 
     async function loadDiscrepancies() {
       if (!currentWsId) return;
       const data = await (await fetch(wsPath("/discrepancies"))).json();
       const items = data.discrepancies || [];
-      document.getElementById("disc-list").innerHTML = items.map(d => `
-        <div class="card">
-          <div class="row" style="justify-content:space-between;">
-            <strong>${esc(d.subject_id)} · ${esc(d.predicate)}</strong>
-            <div>
-              <span class="badge partially_supported">${esc(d.verdict)}</span>
-              <span class="badge">${esc(d.review_status)}</span>
-            </div>
-          </div>
-          <p class="meta">${esc(d.explanation)}</p>
-          <div class="side">
-            <div class="quote-box">
-              <div class="meta">Attributed to ${esc(d.claim_a?.attributed_to || d.claim_a?.publisher)} · ${esc(d.claim_a?.published_at)}</div>
-              <div><strong>${esc(d.claim_a?.value_raw)}</strong></div>
-              <div>"${esc(d.claim_a?.quote)}"</div>
-            </div>
-            <div class="quote-box">
-              <div class="meta">Attributed to ${esc(d.claim_b?.attributed_to || d.claim_b?.publisher)} · ${esc(d.claim_b?.published_at)}</div>
-              <div><strong>${esc(d.claim_b?.value_raw)}</strong></div>
-              <div>"${esc(d.claim_b?.quote)}"</div>
-            </div>
-          </div>
-          <div class="row" style="margin-top:10px;">
-            <button class="secondary rev-btn" data-id="${esc(d.discrepancy_id)}" data-st="confirmed">Confirm</button>
-            <button class="secondary rev-btn" data-id="${esc(d.discrepancy_id)}" data-st="dismissed">Dismiss</button>
-            <button class="secondary rev-btn" data-id="${esc(d.discrepancy_id)}" data-st="needs_evidence">Needs evidence</button>
-          </div>
-        </div>
-      `).join("") || `<div class="card meta">No discrepancies detected in this workspace.</div>`;
+      const listEl = document.getElementById("disc-list");
+      if (!items.length) {
+        listEl.replaceChildren(el("div", { className: "card meta" }, "No discrepancies detected in this workspace."));
+        return;
+      }
+      const nodes = items.map(d =>
+        el("div", { className: "card" }, [
+          el("div", { className: "row", style: { justifyContent: "space-between" } }, [
+            el("strong", null, `${d.subject_id || ""} · ${d.predicate || ""}`),
+            el("div", null, [
+              el("span", { className: "badge partially_supported" }, d.verdict || ""),
+              " ",
+              el("span", { className: "badge" }, d.review_status || ""),
+            ]),
+          ]),
+          el("p", { className: "meta" }, d.explanation || ""),
+          el("div", { className: "side" }, [
+            el("div", { className: "quote-box" }, [
+              el("div", { className: "meta" }, `Attributed to ${d.claim_a?.attributed_to || d.claim_a?.publisher || "unknown"} · ${d.claim_a?.published_at || "?"}`),
+              el("div", null, el("strong", null, d.claim_a?.value_raw || "")),
+              el("div", null, `"${d.claim_a?.quote || ""}"`),
+            ]),
+            el("div", { className: "quote-box" }, [
+              el("div", { className: "meta" }, `Attributed to ${d.claim_b?.attributed_to || d.claim_b?.publisher || "unknown"} · ${d.claim_b?.published_at || "?"}`),
+              el("div", null, el("strong", null, d.claim_b?.value_raw || "")),
+              el("div", null, `"${d.claim_b?.quote || ""}"`),
+            ]),
+          ]),
+          el("div", { className: "row", style: { marginTop: "10px" } }, [
+            el("button", { className: "secondary", onClick: async () => { await submitReview(d.discrepancy_id, "confirmed"); } }, "Confirm"),
+            el("button", { className: "secondary", onClick: async () => { await submitReview(d.discrepancy_id, "dismissed"); } }, "Dismiss"),
+            el("button", { className: "secondary", onClick: async () => { await submitReview(d.discrepancy_id, "needs_evidence"); } }, "Needs evidence"),
+          ]),
+        ])
+      );
+      listEl.replaceChildren(...nodes);
+    }
 
-      document.querySelectorAll(".rev-btn").forEach(btn => {
-        btn.addEventListener("click", async () => {
-          await fetch(wsPath(`/discrepancies/${encodeURIComponent(btn.dataset.id)}/reviews`), {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ status: btn.dataset.st }),
-          });
-          loadDiscrepancies();
-        });
+    async function submitReview(discrepancyId, status) {
+      await fetch(wsPath(`/discrepancies/${encodeURIComponent(discrepancyId)}/reviews`), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status }),
       });
+      await loadDiscrepancies();
     }
 
     document.getElementById("ws-select").addEventListener("change", async (e) => {
@@ -642,31 +687,41 @@
 
     function addPasteRow(prefill) {
       const list = document.getElementById("paste-items-list");
-      const div = document.createElement("div");
-      div.className = "paste-item";
       const idx = list.children.length + 1;
-      div.innerHTML = `
-        <div class="row" style="justify-content:space-between; margin-bottom:8px;">
-          <strong>Article #${idx}</strong>
-          <button type="button" class="secondary rm-paste-btn">Remove</button>
-        </div>
-        <div class="side">
-          <div class="field"><label>Title *</label><input class="p-title" type="text" placeholder="Article headline" value="${esc(prefill?.title || "")}" /></div>
-          <div class="field"><label>Publisher *</label><input class="p-publisher" type="text" placeholder="News outlet / bulletin" value="${esc(prefill?.publisher || "")}" /></div>
-        </div>
-        <div class="side">
-          <div class="field"><label>Published date (ISO) *</label><input class="p-published" type="text" placeholder="2026-04-02 or 2026-04-02T14:30:00Z" value="${esc(prefill?.published_at || "")}" /></div>
-          <div class="field"><label>Canonical URL (optional)</label><input class="p-url" type="text" placeholder="https://example.org/story" value="${esc(prefill?.canonical_url || "")}" /></div>
-        </div>
-        <div class="field"><label>Body text *</label><textarea class="p-body" rows="4" placeholder="Paste full article text...">${esc(prefill?.body || "")}</textarea></div>
-      `;
-      div.querySelector(".rm-paste-btn").addEventListener("click", () => {
-        if (list.children.length > 1) {
-          div.remove();
-          invalidatePreview();
-        }
-      });
-      div.querySelectorAll("input, textarea").forEach(el => el.addEventListener("input", invalidatePreview));
+      const inTitle = el("input", { className: "p-title", type: "text", placeholder: "Article headline", value: prefill?.title || "" });
+      const inPub = el("input", { className: "p-publisher", type: "text", placeholder: "News outlet / bulletin", value: prefill?.publisher || "" });
+      const inPubAt = el("input", { className: "p-published", type: "text", placeholder: "2026-04-02 or 2026-04-02T14:30:00Z", value: prefill?.published_at || "" });
+      const inUrl = el("input", { className: "p-url", type: "text", placeholder: "https://example.org/story", value: prefill?.canonical_url || "" });
+      const inBody = el("textarea", { className: "p-body", rows: 4, placeholder: "Paste full article text...", value: prefill?.body || "" });
+
+      let div;
+      const rmBtn = el("button", {
+        type: "button",
+        className: "secondary rm-paste-btn",
+        onClick: () => {
+          if (list.children.length > 1) {
+            div.remove();
+            invalidatePreview();
+          }
+        },
+      }, "Remove");
+
+      div = el("div", { className: "paste-item" }, [
+        el("div", { className: "row", style: { justifyContent: "space-between", marginBottom: "8px" } }, [
+          el("strong", null, `Article #${idx}`),
+          rmBtn,
+        ]),
+        el("div", { className: "side" }, [
+          el("div", { className: "field" }, [el("label", null, "Title *"), inTitle]),
+          el("div", { className: "field" }, [el("label", null, "Publisher *"), inPub]),
+        ]),
+        el("div", { className: "side" }, [
+          el("div", { className: "field" }, [el("label", null, "Published date (ISO) *"), inPubAt]),
+          el("div", { className: "field" }, [el("label", null, "Canonical URL (optional)"), inUrl]),
+        ]),
+        el("div", { className: "field" }, [el("label", null, "Body text *"), inBody]),
+      ]);
+      [inTitle, inPub, inPubAt, inUrl, inBody].forEach(inp => inp.addEventListener("input", invalidatePreview));
       list.appendChild(div);
     }
 
@@ -741,28 +796,25 @@
       const costText = data.estimated_cost_usd === null || data.estimated_cost_usd === undefined
         ? "unknown pricing"
         : `$${Number(data.estimated_cost_usd).toFixed(5)}`;
-      const itemsHtml = (data.items || []).map(it => {
+      const itemNodes = (data.items || []).map(it => {
         const stCls = it.status === "ok" ? "ok" : it.status === "duplicate" ? "dup" : "err";
-        return `
-          <div class="quote-box" style="margin-top:6px;">
-            <div class="row" style="justify-content:space-between;">
-              <strong>${esc(it.title || it.item_ref)}</strong>
-              <span class="badge ${stCls}">${esc(it.status)}</span>
-            </div>
-            <div class="meta">${esc(it.publisher || "")} ${it.published_at ? "· " + esc(it.published_at) : ""}</div>
-            ${it.error ? `<div style="color:var(--bad); font-size:0.86rem;">${esc(it.error)}</div>` : ""}
-          </div>
-        `;
-      }).join("");
+        return el("div", { className: "quote-box", style: { marginTop: "6px" } }, [
+          el("div", { className: "row", style: { justifyContent: "space-between" } }, [
+            el("strong", null, it.title || it.item_ref || ""),
+            el("span", { className: `badge ${stCls}` }, it.status || ""),
+          ]),
+          el("div", { className: "meta" }, `${it.publisher || ""}${it.published_at ? " · " + it.published_at : ""}`),
+          it.error ? el("div", { style: { color: "var(--bad)", fontSize: "0.86rem" } }, it.error) : null,
+        ]);
+      });
 
-      box.innerHTML = `
-        <div class="signal">
-          <strong>Estimate before submit</strong>
-          ${esc(data.article_count)} article(s) (${esc(data.new_articles)} new, ${esc(data.duplicate_articles)} duplicate, ${esc(data.error_articles)} error)
-          · ~${esc(data.approx_tokens)} tokens · ~${esc(data.estimated_llm_calls)} LLM calls (${esc(data.model)}) · est. ${esc(costText)}
-        </div>
-        ${itemsHtml}
-      `;
+      box.replaceChildren(
+        el("div", { className: "signal" }, [
+          el("strong", null, "Estimate before submit"),
+          `${data.article_count} article(s) (${data.new_articles} new, ${data.duplicate_articles} duplicate, ${data.error_articles} error) · ~${data.approx_tokens} tokens · ~${data.estimated_llm_calls} LLM calls (${data.model || ""}) · est. ${costText}`,
+        ]),
+        ...itemNodes
+      );
       box.classList.remove("hidden");
 
       if (data.can_submit) {
@@ -785,7 +837,7 @@
         return;
       }
       document.getElementById("ingest-modal").classList.add("hidden");
-      document.getElementById("paste-items-list").innerHTML = "";
+      document.getElementById("paste-items-list").replaceChildren();
       addPasteRow();
       invalidatePreview();
       startJobPolling(currentWsId, data.job_id);
@@ -799,52 +851,56 @@
       }
       const pct = job.total > 0 ? Math.round((job.done / job.total) * 100) : 0;
       const stCls = job.status === "committed" ? "supported" : (job.status === "failed" || job.status === "cancelled") ? "insufficient" : "partially_supported";
-      const itemsHtml = (job.items || []).map(it => `
-        <div class="row" style="justify-content:space-between; font-size:0.86rem; padding:4px 0; border-bottom:1px solid var(--border);">
-          <span>${esc(it.title || it.item_ref)} ${it.error ? `<span style="color:var(--bad);">— ${esc(it.error)}</span>` : ""}</span>
-          <span class="badge">${esc(it.status)}</span>
-        </div>
-      `).join("");
 
-      const actionsHtml = [];
+      const actionButtons = [];
       if (job.status === "queued" || job.status === "running") {
-        actionsHtml.push(`<button class="danger" id="job-cancel-btn">Cancel job</button>`);
+        actionButtons.push(el("button", {
+          className: "danger",
+          onClick: async () => {
+            await fetch(`/workspaces/${encodeURIComponent(currentWsId)}/jobs/${encodeURIComponent(job.job_id)}/cancel`, { method: "POST" });
+            await pollJobOnce(currentWsId, job.job_id);
+          },
+        }, "Cancel job"));
       }
       if (job.status === "failed" || job.status === "cancelled") {
-        actionsHtml.push(`<button class="secondary" id="job-retry-btn">Retry failed items</button>`);
+        actionButtons.push(el("button", {
+          className: "secondary",
+          onClick: async () => {
+            await fetch(`/workspaces/${encodeURIComponent(currentWsId)}/jobs/${encodeURIComponent(job.job_id)}/retry`, { method: "POST" });
+            startJobPolling(currentWsId, job.job_id);
+          },
+        }, "Retry failed items"));
       }
 
-      panel.innerHTML = `
-        <div class="row" style="justify-content:space-between;">
-          <div>
-            <strong>Ingestion job ${esc(job.job_id.slice(0, 10))}</strong>
-            <span class="badge ${stCls}" style="margin-left:8px;">${esc(job.status)}</span>
-          </div>
-          <div class="row">
-            <span class="meta">${esc(job.done)} / ${esc(job.total)} done · LLM calls: ${esc(job.llm_calls_used)}${job.max_llm_calls ? " / " + esc(job.max_llm_calls) : ""}</span>
-            ${actionsHtml.join(" ")}
-          </div>
-        </div>
-        <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
-        ${job.error ? `<div style="color:var(--bad); font-size:0.9rem; margin-bottom:6px;">Error: ${esc(job.error)}</div>` : ""}
-        <div>${itemsHtml}</div>
-      `;
+      const itemRows = (job.items || []).map(it =>
+        el("div", {
+          className: "row",
+          style: { justifyContent: "space-between", fontSize: "0.86rem", padding: "4px 0", borderBottom: "1px solid var(--border)" },
+        }, [
+          el("span", null, [
+            it.title || it.item_ref || "",
+            it.error ? el("span", { style: { color: "var(--bad)" } }, ` — ${it.error}`) : null,
+          ]),
+          el("span", { className: "badge" }, it.status || ""),
+        ])
+      );
+
+      panel.replaceChildren(
+        el("div", { className: "row", style: { justifyContent: "space-between" } }, [
+          el("div", null, [
+            el("strong", null, `Ingestion job ${String(job.job_id || "").slice(0, 10)}`),
+            el("span", { className: `badge ${stCls}`, style: { marginLeft: "8px" } }, job.status || ""),
+          ]),
+          el("div", { className: "row" }, [
+            el("span", { className: "meta" }, `${job.done} / ${job.total} done · LLM calls: ${job.llm_calls_used}${job.max_llm_calls ? " / " + job.max_llm_calls : ""}`),
+            ...actionButtons,
+          ]),
+        ]),
+        el("div", { className: "progress-track" }, el("div", { className: "progress-fill", style: { width: `${pct}%` } })),
+        job.error ? el("div", { style: { color: "var(--bad)", fontSize: "0.9rem", marginBottom: "6px" } }, `Error: ${job.error}`) : null,
+        el("div", null, itemRows)
+      );
       panel.classList.remove("hidden");
-
-      const cBtn = document.getElementById("job-cancel-btn");
-      if (cBtn) {
-        cBtn.addEventListener("click", async () => {
-          await fetch(`/workspaces/${encodeURIComponent(currentWsId)}/jobs/${encodeURIComponent(job.job_id)}/cancel`, { method: "POST" });
-          await pollJobOnce(currentWsId, job.job_id);
-        });
-      }
-      const rBtn = document.getElementById("job-retry-btn");
-      if (rBtn) {
-        rBtn.addEventListener("click", async () => {
-          await fetch(`/workspaces/${encodeURIComponent(currentWsId)}/jobs/${encodeURIComponent(job.job_id)}/retry`, { method: "POST" });
-          startJobPolling(currentWsId, job.job_id);
-        });
-      }
     }
 
     async function pollJobOnce(wsId, jobId) {
