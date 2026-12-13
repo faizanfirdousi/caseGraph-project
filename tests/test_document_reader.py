@@ -201,12 +201,13 @@ def test_b4_reader_endpoint_versions_dedup_origin_and_ask_links(
 
 def test_b4_dom_highlights_overlapping_and_adjacent_spans() -> None:
     html_src = Path("app/static/index.html").read_text(encoding="utf-8")
-    for sink in ("innerHTML", "insertAdjacentHTML", "outerHTML", "document.write"):
-        assert sink not in html_src
+    script_code = Path("app/static/app.js").read_text(encoding="utf-8")
+    for text in (html_src, script_code):
+        for sink in ("innerHTML", "insertAdjacentHTML", "outerHTML", "document.write"):
+            assert sink not in text
 
     assert shutil.which("node"), "Node.js required to validate reader highlight sweep"
 
-    script_code = html_src.split("<script>", 1)[1].rsplit("</script>", 1)[0]
     el_code = script_code[
         script_code.index("function el(") : script_code.index("function wsFromHash(")
     ]

@@ -202,7 +202,16 @@ def test_b3_scanned_encrypted_page_cap_and_timeout(
     finally:
         asyncio.run(mgr.close_all())
 
-    # 4. Extraction timeout enforced cleanly
-    valid_pdf = _make_pdf(["Hello page one"])
+    # 4. Extraction timeout enforced cleanly per page
+    valid_pdf = _make_pdf(["Hello page one", "Hello page two", "Hello page three"])
     with pytest.raises(PDFValidationError, match="timed out"):
         extract_pdf_document(valid_pdf, timeout_s=0.0)
+
+    def slow_extract_text(_self: Any, *_a: Any, **_kw: Any) -> str:
+        time.sleep(0.05)
+        return "slow page text"
+
+    monkeypatch.setattr(pypdf.PageObject, "extract_text", slow_extract_text)
+    with pytest.raises(PDFValidationError, match="timed out"):
+        extract_pdf_document(valid_pdf, timeout_s=0.07)
+

@@ -489,8 +489,11 @@ def test_xss_payloads_inert_in_api_and_static_ui(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     html_src = Path("app/static/index.html").read_text(encoding="utf-8")
-    for sink in ("innerHTML", "insertAdjacentHTML", "outerHTML", "document.write"):
-        assert sink not in html_src, f"Unsafe HTML sink {sink!r} found in index.html"
+    script_code = Path("app/static/app.js").read_text(encoding="utf-8")
+    for label, text in (("index.html", html_src), ("app.js", script_code)):
+        for sink in ("innerHTML", "insertAdjacentHTML", "outerHTML", "document.write"):
+            assert sink not in text, f"Unsafe HTML sink {sink!r} found in {label}"
+    assert "<script src=\"/static/app.js\" defer></script>" in html_src
 
     monkeypatch.setenv("CASEGRAPH_INGEST_ENABLED", "true")
     mgr = WorkspaceManager(
@@ -536,6 +539,14 @@ def test_xss_payloads_inert_in_api_and_static_ui(
     app = create_app(manager=mgr, llm_factory=lambda: XssLLM())
     try:
         with TestClient(app) as client:
+            home_res = client.get("/")
+            assert home_res.status_code == 200
+            csp = home_res.headers.get("content-security-policy", "")
+            assert "script-src 'self'" in csp
+            assert "'unsafe-inline'" not in csp.split("script-src", 1)[1].split(";", 1)[0]
+            assert home_res.headers.get("x-content-type-options") == "nosniff"
+            assert home_res.headers.get("x-frame-options") == "DENY"
+
             # 1. Pasted XSS strings
             j1 = client.post(
                 f"/workspaces/{ws_id}/ingest",
@@ -578,7 +589,6 @@ def test_xss_payloads_inert_in_api_and_static_ui(
 
             # 3. Verify UI DOM construction in Node renders payloads purely as text nodes (zero injected tags).
             if shutil.which("node"):
-                script_code = html_src.split("<script>", 1)[1].rsplit("</script>", 1)[0]
                 el_fn_start = script_code.index("function el(")
                 render_start = script_code.index("function renderDocuments(")
                 render_end = script_code.index("async function loadDocuments(")

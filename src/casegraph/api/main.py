@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import os
 import tempfile
@@ -519,6 +520,49 @@ class _StaticStateManagerAdapter:
         await self._inner.close_all()
 
 
+def client_ip_for_rate_limit(request: Request) -> str:
+    """Resolve real client IP for rate limiting, trusting X-Forwarded-For only from CASEGRAPH_TRUSTED_PROXIES."""
+    peer = (request.client.host if request.client else "") or "unknown"
+    raw_trusted = os.environ.get("CASEGRAPH_TRUSTED_PROXIES", "").strip()
+    if not raw_trusted or peer == "unknown":
+        return peer
+    try:
+        peer_ip = ipaddress.ip_address(peer.split("%", 1)[0])
+    except ValueError:
+        return peer
+
+    trusted_nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for entry in raw_trusted.split(","):
+        tok = entry.strip()
+        if not tok:
+            continue
+        try:
+            trusted_nets.append(ipaddress.ip_network(tok, strict=False))
+        except ValueError:
+            continue
+
+    def _is_trusted(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+        return any(ip_obj in net for net in trusted_nets)
+
+    if not _is_trusted(peer_ip):
+        return peer
+
+    xff = request.headers.get("x-forwarded-for", "").strip()
+    if not xff:
+        return peer
+    hops = [h.strip() for h in xff.split(",") if h.strip()]
+    valid_ips: list[str] = []
+    for hop in reversed(hops):
+        try:
+            hop_ip = ipaddress.ip_address(hop.split("%", 1)[0])
+        except ValueError:
+            continue
+        valid_ips.append(str(hop_ip))
+        if not _is_trusted(hop_ip):
+            return str(hop_ip)
+    return valid_ips[-1] if valid_ips else peer
+
+
 def create_app(
     state: WorkspaceState | None = None,
     manager: WorkspaceManager | None = None,
@@ -567,6 +611,18 @@ def create_app(
 
     app = FastAPI(title="CaseGraph Workspace API", version="0.2.0", lifespan=lifespan)
     fetch_limiter = SlidingWindowRateLimiter(max_requests=fetch_rate_limit, window_seconds=60.0)
+
+    @app.middleware("http")
+    async def security_headers_middleware(request: Request, call_next: Any) -> Any:
+        resp = await call_next(request)
+        resp.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+        )
+        resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+        resp.headers.setdefault("X-Frame-Options", "DENY")
+        return resp
 
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -1116,7 +1172,7 @@ def create_app(
             meta = mgr.get_metadata(workspace_id)
             if meta.status == "archived":
                 raise WorkspaceArchivedError(f"Workspace {workspace_id} is archived and read-only.")
-            client_ip = request.client.host if request.client else "unknown"
+            client_ip = client_ip_for_rate_limit(request)
             fetch_limiter.check_and_record(client_ip)
             draft = await asyncio.to_thread(
                 fetch_url_draft,

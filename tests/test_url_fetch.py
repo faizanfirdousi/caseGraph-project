@@ -308,3 +308,110 @@ def test_b2_api_fetch_endpoint_non_committing_and_rate_limit(
             )
     finally:
         asyncio.run(mgr.close_all())
+
+
+def test_b2_trafilatura_fetch_url_never_called_and_verify_tls_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import trafilatura
+
+    monkeypatch.setattr(
+        trafilatura,
+        "fetch_url",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("trafilatura.fetch_url must NEVER be called")),
+    )
+
+    recorded_clients: list[dict[str, Any]] = []
+    real_client = httpx.Client
+
+    class RecordingClient(real_client):
+        def __init__(self, **kwargs: Any) -> None:
+            recorded_clients.append(dict(kwargs))
+            super().__init__(**kwargs)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/robots.txt":
+            return httpx.Response(404)
+        return httpx.Response(200, headers={"Content-Type": "text/html"}, text=SAMPLE_ARTICLE_HTML)
+
+    import casegraph.ingestion.url_fetch as uf
+
+    monkeypatch.setattr(uf.httpx, "Client", RecordingClient)
+    draft = fetch_url_draft(
+        "https://news.example.org/tls-check",
+        resolver=_public_resolver,
+        transport=httpx.MockTransport(handler),
+    )
+    assert draft["title"] == "North Basin Spill Update"
+    assert len(recorded_clients) == 2
+    assert all(c.get("verify") is True for c in recorded_clients)
+
+
+def test_b2_rate_limiter_trusted_proxy_xff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/robots.txt":
+            return httpx.Response(404)
+        return httpx.Response(200, headers={"Content-Type": "text/html"}, text=SAMPLE_ARTICLE_HTML)
+
+    mgr = WorkspaceManager(
+        registry_path=tmp_path / "reg.sqlite",
+        workspaces_root=tmp_path / "ws",
+        kuzu_buffer_mb=64,
+        answerer_factory=lambda p: Answerer(DiskCache(p / "llm_cache"), mode="stub"),
+    )
+    ws_id = mgr.create_workspace(name="Proxy RL", is_default=True).workspace_id
+    app = create_app(
+        manager=mgr,
+        url_resolver=_public_resolver,
+        url_transport=httpx.MockTransport(handler),
+        fetch_rate_limit=1,
+    )
+    try:
+        monkeypatch.setenv("CASEGRAPH_INGEST_ENABLED", "true")
+        with TestClient(app) as client:
+            # 1. Without CASEGRAPH_TRUSTED_PROXIES set, X-Forwarded-For is ignored (cannot bypass limit)
+            monkeypatch.delenv("CASEGRAPH_TRUSTED_PROXIES", raising=False)
+            assert (
+                client.post(
+                    f"/workspaces/{ws_id}/ingest/fetch",
+                    json={"url": "https://news.example.org/1"},
+                    headers={"X-Forwarded-For": "198.51.100.1"},
+                ).status_code
+                == 200
+            )
+            assert (
+                client.post(
+                    f"/workspaces/{ws_id}/ingest/fetch",
+                    json={"url": "https://news.example.org/2"},
+                    headers={"X-Forwarded-For": "198.51.100.2"},
+                ).status_code
+                == 429
+            )
+
+            # 2. Trusted proxy (CASEGRAPH_TRUSTED_PROXIES) resolves real client IP right-to-left
+            from fastapi import Request
+
+            from casegraph.api.main import client_ip_for_rate_limit
+
+            monkeypatch.setenv("CASEGRAPH_TRUSTED_PROXIES", "127.0.0.1,10.0.0.0/8")
+            scope_trusted = {
+                "type": "http",
+                "method": "POST",
+                "path": "/",
+                "headers": [(b"x-forwarded-for", b"1.1.1.1, 203.0.113.9, 10.0.0.5")],
+                "client": ("127.0.0.1", 12345),
+            }
+            assert client_ip_for_rate_limit(Request(scope_trusted)) == "203.0.113.9"
+
+            scope_untrusted = {
+                "type": "http",
+                "method": "POST",
+                "path": "/",
+                "headers": [(b"x-forwarded-for", b"203.0.113.9")],
+                "client": ("198.51.100.77", 12345),
+            }
+            assert client_ip_for_rate_limit(Request(scope_untrusted)) == "198.51.100.77"
+    finally:
+        asyncio.run(mgr.close_all())

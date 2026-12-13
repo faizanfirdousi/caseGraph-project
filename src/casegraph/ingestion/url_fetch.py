@@ -215,6 +215,7 @@ def _guarded_get(
     client_kwargs: dict[str, Any] = {
         "follow_redirects": False,
         "trust_env": False,
+        "verify": True,
     }
     if transport is not None:
         client_kwargs["transport"] = transport

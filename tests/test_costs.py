@@ -343,3 +343,77 @@ def test_b1_unknown_model_price_refused_with_cap_and_logged_without_cap(
             )
     finally:
         asyncio.run(mgr.close_all())
+
+
+def test_b1_spend_cap_race_6_concurrent_extractions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With concurrency=6 and cap just above 1 call worst-case, at most ONE call executes."""
+    import threading
+
+    from casegraph.ingestion.extract import EXTRACT_SYSTEM_PROMPT, build_extraction_prompt
+    from casegraph.workspaces.costs import worst_case_call_cost_usd
+
+    monkeypatch.setenv("CASEGRAPH_INGEST_ENABLED", "true")
+    monkeypatch.setenv("CASEGRAPH_EXTRACT_CONCURRENCY", "6")
+
+    sample_body = "Berth 9 lost 4 cranes."
+    sample_prompt = build_extraction_prompt(
+        title="Doc 0",
+        publisher="Pub",
+        published_at="2026-04-01",
+        body=sample_body,
+    )
+    one_wc = worst_case_call_cost_usd(
+        "gpt-4o-mini", EXTRACT_SYSTEM_PROMPT, sample_prompt, max_out_tokens=1024
+    )
+    assert one_wc is not None
+    # Cap strictly covers 1 worst-case call, NEVER 2 concurrent worst-case calls.
+    cap = round(one_wc * 1.15, 8)
+    assert cap >= one_wc and cap < one_wc * 2
+
+    mgr = WorkspaceManager(
+        registry_path=tmp_path / "reg.sqlite",
+        workspaces_root=tmp_path / "ws",
+        kuzu_buffer_mb=64,
+        answerer_factory=lambda p: Answerer(DiskCache(p / "llm_cache"), mode="stub"),
+    )
+    ws_id = mgr.create_workspace(
+        name="Concurrent Cap Race", spend_cap_usd=cap, is_default=True
+    ).workspace_id
+
+    lock = threading.Lock()
+    entered: list[str] = []
+
+    class SlowConcurrentLLM(UsageFakeLLM):
+        def complete_json_with_usage(self, *, system: str, user: str) -> tuple[dict[str, Any], int, int]:
+            with lock:
+                entered.append(user)
+            # Hold call open so all 6 threads overlap cleanly inside sem(6).
+            time.sleep(0.15)
+            return super().complete_json_with_usage(system=system, user=user)
+
+    llm = SlowConcurrentLLM(model="gpt-4o-mini", in_tokens=500, out_tokens=200)
+    app = create_app(manager=mgr, llm_factory=lambda: llm)
+    try:
+        with TestClient(app) as client:
+            articles = [
+                {
+                    "title": f"Doc {i}",
+                    "publisher": "Pub",
+                    "published_at": "2026-04-01",
+                    "canonical_url": f"https://example.org/conc-{i}",
+                    "body": sample_body,
+                }
+                for i in range(6)
+            ]
+            j = client.post(
+                f"/workspaces/{ws_id}/ingest", json={"articles": articles}
+            ).json()["job_id"]
+            job = _wait_job(client, ws_id, j)
+            assert job["status"] == "failed"
+            assert job["error"] == "budget_exceeded"
+            assert len(entered) == 1
+            assert client.get(f"/workspaces/{ws_id}").json()["spent_usd"] <= cap
+    finally:
+        asyncio.run(mgr.close_all())
