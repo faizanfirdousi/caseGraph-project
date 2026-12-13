@@ -129,6 +129,18 @@ def _is_retryable_llm_error(exc: Exception) -> bool:
     ) or any(tok in msg for tok in ("429", "503", "unavailable"))
 
 
+def _strip_json_fences(raw: str) -> str:
+    stripped = raw.strip()
+    if stripped.startswith("```"):
+        lines = stripped.splitlines()
+        if lines and lines[0].lstrip().startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        stripped = "\n".join(lines).strip()
+    return stripped
+
+
 class LitellmJSONClient:
     """Production JSON LLM client via litellm (temperature 0; requires API key, no stub fallback)."""
 
@@ -136,7 +148,7 @@ class LitellmJSONClient:
         self,
         model: str = "gpt-4o-mini",
         *,
-        max_tokens: int = 1024,
+        max_tokens: int = 4096,
         max_attempts: int = 4,
         base_delay: float = 0.5,
         sleep_fn: Callable[[float], None] = time.sleep,
@@ -155,6 +167,7 @@ class LitellmJSONClient:
 
         require_api_key(f"LitellmJSONClient ({self.model})", model=self.model)
         extra: dict[str, Any] = {"drop_params": True} if self.model.startswith("gemini/") else {}
+        call_max_tokens = self.max_tokens
         last_exc: Exception | None = None
         for attempt in range(1, self.max_attempts + 1):
             try:
@@ -165,13 +178,12 @@ class LitellmJSONClient:
                         {"role": "user", "content": user},
                     ],
                     temperature=0,
-                    max_tokens=self.max_tokens,
+                    max_tokens=call_max_tokens,
                     response_format={"type": "json_object"},
                     **extra,
                 )
-                raw = (resp.choices[0].message.content or "").strip()
-                if raw.startswith("```"):
-                    raw = raw.strip("`").removeprefix("json").strip()
+                choice = resp.choices[0]
+                raw = _strip_json_fences(choice.message.content or "")
                 parsed = json.loads(raw)
                 usage = getattr(resp, "usage", None)
                 in_tok = int(getattr(usage, "prompt_tokens", 0) or 0)
@@ -183,8 +195,11 @@ class LitellmJSONClient:
                 return parsed, in_tok, out_tok
             except Exception as exc:
                 last_exc = exc
-                if attempt >= self.max_attempts or not _is_retryable_llm_error(exc):
+                is_json_retry = isinstance(exc, json.JSONDecodeError)
+                if attempt >= self.max_attempts or not (_is_retryable_llm_error(exc) or is_json_retry):
                     raise
+                if is_json_retry:
+                    call_max_tokens = min(16384, max(call_max_tokens * 2, 8192))
                 delay = self.base_delay * (2 ** (attempt - 1)) * (0.5 + 0.5 * self._jitter())
                 self._sleep(delay)
         assert last_exc is not None

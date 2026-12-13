@@ -269,6 +269,29 @@ def test_litellm_retry_backoff_jitter_and_single_item_failure(
     assert attempts["n"] == 1
     assert sleeps == []
 
+    # Truncated JSON retries with escalated max_tokens and parses fenced JSON cleanly
+    default_client = LitellmJSONClient(model="gpt-4o-mini")
+    assert default_client.max_tokens == 4096
+
+    seen_max_tokens: list[int] = []
+
+    def truncated_then_complete(**kwargs: Any) -> Any:
+        seen_max_tokens.append(int(kwargs["max_tokens"]))
+        if len(seen_max_tokens) == 1:
+            return FakeResp('{"claims": [{"quote": "unterminated')
+        return FakeResp('```json\n{"ok": true}\n```')
+
+    monkeypatch.setattr(litellm, "completion", truncated_then_complete)
+    retry_trunc = LitellmJSONClient(
+        model="gpt-4o-mini",
+        max_tokens=1024,
+        max_attempts=3,
+        base_delay=0.0,
+        sleep_fn=lambda _d: None,
+    )
+    assert retry_trunc.complete_json(system="s", user="u") == {"ok": True}
+    assert seen_max_tokens == [1024, 8192]
+
     # In a batch job, 429 exhaustion fails ONLY that single item while the other commits.
     monkeypatch.setenv("CASEGRAPH_INGEST_ENABLED", "true")
     mgr = WorkspaceManager(

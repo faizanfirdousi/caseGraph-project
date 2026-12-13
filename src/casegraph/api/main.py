@@ -773,7 +773,7 @@ def create_app(
                     if not hasattr(mgr, "reserve_budget"):
                         return 0.0
                     wc = worst_case_call_cost_usd(
-                        model_name, system_prompt, user_prompt, max_out_tokens=1024
+                        model_name, system_prompt, user_prompt, max_out_tokens=2048
                     )
                     return mgr.reserve_budget(workspace_id, model_name=model_name, worst_case_usd=wc)
 
