@@ -1,0 +1,11 @@
+services:
+  casegraph:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      - CASEGRAPH_BACKEND=kuzu
+      - CASEGRAPH_DEMO_MODE=${CASEGRAPH_DEMO_MODE:-stub}
+    env_file:
+      - path: .env
+        required: false

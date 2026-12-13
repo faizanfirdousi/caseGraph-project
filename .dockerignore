@@ -1,0 +1,16 @@
+.git
+.venv
+__pycache__
+*.pyc
+.pytest_cache
+.ruff_cache
+.hydradb
+data/graphs
+data/raw
+data/sqlite
+data/cache
+data/workspace_fictional
+data/incident/articles
+results
+.env
+.env.*
