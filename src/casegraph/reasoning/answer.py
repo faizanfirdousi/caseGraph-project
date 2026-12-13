@@ -166,12 +166,14 @@ class Answerer:
                 {"role": "system", "content": PROMPT},
                 {"role": "user", "content": f"{packed.context_text}\n\nQuestion: {question}"},
             ]
+            extra = {"drop_params": True} if self.model.startswith("gemini/") else {}
             response = litellm.completion(
                 model=self.model,
                 messages=messages,
                 temperature=0,
                 max_tokens=1024,
                 response_format={"type": "json_object"},
+                **extra,
             )
             content = response.choices[0].message.content
             cost = float(getattr(response, "_hidden_params", {}).get("response_cost", 0.0) or 0.0)

@@ -43,6 +43,14 @@ def test_g1_answerer_and_embedder_refuse_silent_fallback(
     with pytest.raises(MissingCredentialsError, match="OPENROUTER_API_KEY"):
         require_api_key("test", model="openrouter/openai/gpt-4o-mini")
 
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    with pytest.raises(MissingCredentialsError, match="GEMINI_API_KEY"):
+        require_api_key("test", model="gemini/gemini-3.5-flash-lite")
+
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    with pytest.raises(MissingCredentialsError, match="GROQ_API_KEY"):
+        require_api_key("test", model="groq/openai/gpt-oss-120b")
+
     with pytest.raises(MissingCredentialsError):
         make_embedder(cache, embedder="text-embedding-3-small")
 

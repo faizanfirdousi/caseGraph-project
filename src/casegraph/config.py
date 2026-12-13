@@ -12,6 +12,12 @@ from dotenv import load_dotenv
 VALID_ANSWER_MODES = {"llm", "stub"}
 VALID_EXTRACTION_MODES = {"llm", "regex"}
 
+_PROVIDER_ENV_VARS: tuple[tuple[str, str], ...] = (
+    ("openrouter/", "OPENROUTER_API_KEY"),
+    ("gemini/", "GEMINI_API_KEY"),
+    ("groq/", "GROQ_API_KEY"),
+)
+
 
 class MissingCredentialsError(RuntimeError):
     """Raised when an LLM/embedding component is configured without an API key."""
@@ -26,10 +32,18 @@ def load_env(env_path: str | Path = ".env") -> None:
     load_dotenv(dotenv_path=env_path, override=False)
 
 
+def provider_env_var(model: str = "") -> str:
+    """Return the API-key environment variable required for ``model``."""
+    for prefix, env_var in _PROVIDER_ENV_VARS:
+        if model.startswith(prefix):
+            return env_var
+    return "OPENAI_API_KEY"
+
+
 def require_api_key(component: str, model: str = "") -> str:
     """Return the required provider API key or raise loudly (no silent fallback)."""
     load_env()
-    env_var = "OPENROUTER_API_KEY" if model.startswith("openrouter/") else "OPENAI_API_KEY"
+    env_var = provider_env_var(model)
     key = os.environ.get(env_var, "").strip()
     if not key:
         raise MissingCredentialsError(

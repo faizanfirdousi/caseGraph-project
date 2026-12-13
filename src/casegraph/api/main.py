@@ -127,17 +127,33 @@ async def bootstrap_workspace(
     env_file_vals = dotenv_values(".env") if Path(".env").exists() else {}
     has_openai = bool(os.environ.get("OPENAI_API_KEY", "").strip())
     has_openrouter = bool(os.environ.get("OPENROUTER_API_KEY", "").strip())
-    has_key = has_openai or has_openrouter
+    has_gemini = bool(os.environ.get("GEMINI_API_KEY", "").strip())
+    has_groq = bool(os.environ.get("GROQ_API_KEY", "").strip())
+    has_key = has_openai or has_openrouter or has_gemini or has_groq
     allow_demo_stub = os.environ.get("CASEGRAPH_DEMO_MODE", "").lower() == "stub"
 
-    # Prefer OpenRouter if OPENROUTER_API_KEY is configured in .env without OPENAI_API_KEY
-    # (prevents a stale OPENAI_API_KEY in the shell from hijacking model routing).
-    prefer_openrouter = has_openrouter and (
-        bool((env_file_vals.get("OPENROUTER_API_KEY") or "").strip())
-        and not bool((env_file_vals.get("OPENAI_API_KEY") or "").strip())
-        or not has_openai
-    )
-    default_model = "openrouter/openai/gpt-4o-mini" if prefer_openrouter else "gpt-4o-mini"
+    env_openai = bool((env_file_vals.get("OPENAI_API_KEY") or "").strip())
+    env_gemini = bool((env_file_vals.get("GEMINI_API_KEY") or "").strip())
+    env_openrouter = bool((env_file_vals.get("OPENROUTER_API_KEY") or "").strip())
+    env_groq = bool((env_file_vals.get("GROQ_API_KEY") or "").strip())
+
+    # Prefer keys configured in .env over a potentially stale shell key.
+    if env_openai:
+        default_model = "gpt-4o-mini"
+    elif env_gemini:
+        default_model = "gemini/gemini-3.5-flash-lite"
+    elif env_openrouter:
+        default_model = "openrouter/openai/gpt-4o-mini"
+    elif env_groq:
+        default_model = "groq/openai/gpt-oss-120b"
+    elif has_openai:
+        default_model = "gpt-4o-mini"
+    elif has_gemini:
+        default_model = "gemini/gemini-3.5-flash-lite"
+    elif has_openrouter:
+        default_model = "openrouter/openai/gpt-4o-mini"
+    else:
+        default_model = "groq/openai/gpt-oss-120b" if has_groq else "gpt-4o-mini"
     chosen_model = os.environ.get("CASEGRAPH_MODEL", default_model)
 
     llm_client = llm_override

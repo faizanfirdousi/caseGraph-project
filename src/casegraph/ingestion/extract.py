@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -100,7 +101,7 @@ class JSONLLMClient(Protocol):
 
 
 class LitellmJSONClient:
-    """Production JSON LLM client via litellm (temperature 0; requires OPENAI_API_KEY)."""
+    """Production JSON LLM client via litellm (temperature 0; requires provider API key)."""
 
     def __init__(self, model: str = "gpt-4o-mini", *, max_tokens: int = 1024) -> None:
         require_api_key(f"LitellmJSONClient ({model})", model=model)
@@ -111,16 +112,37 @@ class LitellmJSONClient:
         import litellm
 
         require_api_key(f"LitellmJSONClient ({self.model})", model=self.model)
-        resp = litellm.completion(
-            model=self.model,
-            messages=[
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
-            temperature=0,
-            max_tokens=self.max_tokens,
-            response_format={"type": "json_object"},
-        )
+        extra: dict[str, Any] = {"drop_params": True} if self.model.startswith("gemini/") else {}
+        last_exc: Exception | None = None
+        for attempt in range(5):
+            try:
+                resp = litellm.completion(
+                    model=self.model,
+                    messages=[
+                        {"role": "system", "content": system},
+                        {"role": "user", "content": user},
+                    ],
+                    temperature=0,
+                    max_tokens=self.max_tokens,
+                    response_format={"type": "json_object"},
+                    **extra,
+                )
+                break
+            except Exception as exc:
+                last_exc = exc
+                status = getattr(exc, "status_code", None)
+                msg = str(exc).lower()
+                transient = (
+                    status in (429, 500, 502, 503, 504)
+                    or "503" in msg
+                    or "429" in msg
+                    or "unavailable" in msg
+                )
+                if not transient or attempt == 4:
+                    raise
+                time.sleep(min(8.0, 0.75 * (2**attempt)))
+        else:  # pragma: no cover
+            raise last_exc  # type: ignore[misc]
         raw = (resp.choices[0].message.content or "").strip()
         if raw.startswith("```"):
             raw = raw.strip("`").removeprefix("json").strip()
