@@ -19,18 +19,18 @@ from casegraph.reasoning.verify import CitedClaim
 from casegraph.retrieval.packer import PackedContext
 from casegraph.storage.cache import DiskCache, cache_key
 
-PROMPT_VERSION = "answer-v1"
+PROMPT_VERSION = "answer-v2"
 
 PROMPT = """You answer questions using ONLY the numbered evidence passages below.
 Return a single JSON object with these keys:
-  "answer": a short answer string.
+  "answer": the shortest exact answer string (e.g. "Yes", "No", or the concise entity/name/value with no full-sentence padding; use "Insufficient information." when status is "insufficient").
   "status": one of "supported", "partially_supported", "insufficient".
   "claims": list of {"text", "document_id", "quote", "published_at"} where
             "quote" is copied verbatim from a passage and "document_id" matches
-            that passage's header.
+            that passage's header (empty list [] when status is "insufficient").
   "unknowns": list of what the evidence does not establish.
-If the passages do not establish the answer, set "status" to "insufficient" and
-"answer" to "Insufficient information." Never assert beyond the passages."""
+If the passages do not establish the answer, set "status" to "insufficient",
+"answer" to "Insufficient information.", and "claims" to []. Never assert beyond the passages."""
 
 
 @dataclass

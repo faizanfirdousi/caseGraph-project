@@ -47,17 +47,19 @@ from casegraph.ingestion.register import register_corpus
 from casegraph.reasoning.answer import Answerer
 from casegraph.reasoning.answerability import AnswerabilityGate
 from casegraph.reasoning.verify import verify_claims
-from casegraph.retrieval.bm25 import BM25Retriever
+from casegraph.retrieval.bm25 import BM25Retriever, candidate_from_record
 from casegraph.retrieval.fusion import FusionRetriever, by_document
 from casegraph.retrieval.graph import GraphRetriever
 from casegraph.retrieval.packer import pack_candidates
-from casegraph.retrieval.protocol import RetrievalRequest, load_records
+from casegraph.retrieval.protocol import PassageCandidate, PassageRecord, RetrievalRequest, load_records
 from casegraph.retrieval.vector import MetadataVectorRetriever, VectorRetriever, make_embedder
 from casegraph.storage.cache import DiskCache
 from casegraph.storage.sqlite import EvidenceStore
 
 DEFAULT_SYSTEMS = ["A", "B", "C", "E"]
 GRAPH_SYSTEMS = {"D", "F"}
+DIAGNOSTIC_ORACLE = "ORACLE"
+DIAGNOSTIC_ABSTAIN = "ALWAYS-ABSTAIN"
 NULL_PHRASE = "Insufficient information."
 
 
@@ -73,6 +75,7 @@ class QueryResult:
     mrr: float
     multi_source: float | None
     citation_precision: float | None
+    citations_made: int
     abstained: int
     is_null: int
     answer: str
@@ -82,6 +85,44 @@ class QueryResult:
     latency_ms: float
     cost_usd: float
     context_hash: str
+
+
+class CachedRetriever:
+    """Cache retrieved candidates per query so F reuses D's graph retrieval."""
+
+    def __init__(self, inner: Any) -> None:
+        self.inner = inner
+        self.system_id = getattr(inner, "system_id", "D")
+        self._cache: dict[tuple[str, str, str | None, str | None], list[PassageCandidate]] = {}
+
+    async def retrieve(self, request: RetrievalRequest) -> list[PassageCandidate]:
+        key = (request.query_id, request.query, request.as_of, request.known_at)
+        if key not in self._cache:
+            self._cache[key] = await self.inner.retrieve(request)
+        return list(self._cache[key])
+
+
+class OracleDiagnosticRetriever:
+    """Diagnostic-only retriever that returns all passages of gold documents."""
+
+    system_id = DIAGNOSTIC_ORACLE
+
+    def __init__(self, records: list[PassageRecord], by_url: dict[str, Any]) -> None:
+        self.by_doc: dict[str, list[PassageRecord]] = {}
+        for r in records:
+            self.by_doc.setdefault(r.document_id, []).append(r)
+        self.by_url = by_url
+
+    def retrieve_for_gold(self, query: str, gold_docs: list[str]) -> list[PassageCandidate]:
+        q_terms = {t for t in query.lower().split() if len(t) >= 3}
+        out: list[PassageCandidate] = []
+        for rank_doc, doc_id in enumerate(gold_docs):
+            passages = self.by_doc.get(doc_id, [])
+            for r in passages:
+                overlap = sum(1 for t in q_terms if t in r.text.lower()) if q_terms else 0
+                score = float(len(gold_docs) - rank_doc) + 0.01 * overlap - 0.0001 * r.ordinal
+                out.append(candidate_from_record(r, score, self.system_id))
+        return out
 
 
 def load_config(path: str | Path) -> dict[str, Any]:
@@ -122,19 +163,27 @@ def build_retrievers(
         retrievers["B"] = vector
     if "C" in systems:
         retrievers["C"] = MetadataVectorRetriever(records, embedder, publishers=publishers)
+    shared_graph = (
+        CachedRetriever(
+            GraphRetriever(
+                gateway, records, source_map=source_map, depth=cfg.get("bfs_depth", 2)
+            )
+        )
+        if (GRAPH_SYSTEMS & set(systems))
+        else None
+    )
     if "D" in systems:
         if gateway is None:
             raise RuntimeError("System D needs a graph; run `make build-graph` first.")
-        retrievers["D"] = GraphRetriever(
-            gateway, records, source_map=source_map, depth=cfg.get("bfs_depth", 2)
-        )
+        retrievers["D"] = shared_graph
     if "E" in systems:
         retrievers["E"] = FusionRetriever("E", [bm25, vector], k=cfg.get("rrf_k", 60))
     if "F" in systems:
         if gateway is None:
             raise RuntimeError("System F needs a graph; run `make build-graph` first.")
-        d = GraphRetriever(gateway, records, source_map=source_map, depth=cfg.get("bfs_depth", 2))
-        retrievers["F"] = FusionRetriever("F", [vector, d], k=cfg.get("rrf_k", 60), key=by_document)
+        retrievers["F"] = FusionRetriever(
+            "F", [vector, shared_graph], k=cfg.get("rrf_k", 60), key=by_document
+        )
     return retrievers
 
 
@@ -160,12 +209,51 @@ async def _run_one(
 
     request = RetrievalRequest(query=query, query_id=query_id, top_k=cfg.get("top_k", 20))
     started = time.perf_counter()
-    candidates = await retriever.retrieve(request)
+    if system == DIAGNOSTIC_ABSTAIN:
+        packed = pack_candidates(
+            [],
+            budget_tokens=cfg.get("context_budget_tokens", 4000),
+            include_header=cfg.get("passage_header", True),
+            origin_by_document=origin_map,
+            max_documents=cfg.get("pack_k", 5),
+        )
+        latency_ms = (time.perf_counter() - started) * 1000.0
+        correct = int(answer_correct(NULL_PHRASE, gold_answer) if gold_answer is not None else False)
+        metrics = evidence_metrics([], gold_docs, k=5)
+        return QueryResult(
+            run_id=run_id,
+            query_id=query_id,
+            system=system,
+            query_type=query_type,
+            correct=correct,
+            recall_at_5=metrics.recall_at_k,
+            precision_at_5=metrics.precision_at_k,
+            mrr=metrics.mrr,
+            multi_source=metrics.multi_source_coverage,
+            citation_precision=None,
+            citations_made=0,
+            abstained=1,
+            is_null=int(is_null),
+            answer=NULL_PHRASE,
+            status="insufficient",
+            gold_documents=gold_docs,
+            retrieved_documents=[],
+            latency_ms=latency_ms,
+            cost_usd=0.0,
+            context_hash=answer_context_hash(""),
+        )
+
+    if isinstance(retriever, OracleDiagnosticRetriever):
+        candidates = retriever.retrieve_for_gold(query, gold_docs)
+    else:
+        candidates = await retriever.retrieve(request)
+
     packed = pack_candidates(
         candidates,
         budget_tokens=cfg.get("context_budget_tokens", 4000),
         include_header=cfg.get("passage_header", True),
         origin_by_document=origin_map,
+        max_documents=cfg.get("pack_k", 5),
     )
     answer = answerer.answer(query, packed, system_id=system)
     report = gate.evaluate(query, packed)
@@ -184,15 +272,17 @@ async def _run_one(
         known_document_ids=known_document_ids,
         prior_status=status,
     )
+    citations_made = len(answer.claims)
     citation_precision = (
-        len(verified.ok_claims) / len(answer.claims) if answer.claims else None
+        len(verified.ok_claims) / citations_made if citations_made > 0 else None
     )
 
     abstained = status == "insufficient"
     pred = NULL_PHRASE if (abstained or not answer.answer) else answer.answer
     correct = int(answer_correct(pred, gold_answer) if gold_answer is not None else False)
 
-    metrics = evidence_metrics(packed.document_ids, gold_docs, k=5)
+    unique_packed_docs = list(dict.fromkeys(packed.document_ids))
+    metrics = evidence_metrics(unique_packed_docs, gold_docs, k=5)
 
     return QueryResult(
         run_id=run_id,
@@ -205,12 +295,13 @@ async def _run_one(
         mrr=metrics.mrr,
         multi_source=metrics.multi_source_coverage,
         citation_precision=citation_precision,
+        citations_made=citations_made,
         abstained=int(abstained),
         is_null=int(is_null),
         answer=answer.answer,
         status=status,
         gold_documents=gold_docs,
-        retrieved_documents=packed.document_ids,
+        retrieved_documents=unique_packed_docs,
         latency_ms=latency_ms,
         cost_usd=answer.cost_usd,
         context_hash=answer_context_hash(packed.context_text),
@@ -246,6 +337,7 @@ def _agg(rows: list[QueryResult]) -> dict[str, Any]:
     latencies = [r.latency_ms for r in rows]
     tp = sum(1 for r in rows if r.abstained and r.is_null)
     fp = sum(1 for r in rows if r.abstained and not r.is_null)
+    citing = [r.citation_precision for r in rows if r.citation_precision is not None]
     return {
         "n": len(rows),
         "accuracy": _mean_ci([r.correct for r in rows]),
@@ -253,7 +345,9 @@ def _agg(rows: list[QueryResult]) -> dict[str, Any]:
         "precision_at_5": _mean_ci([r.precision_at_5 for r in non_null]),
         "mrr": _mean_ci([r.mrr for r in non_null]),
         "multi_source": _mean_ci([r.multi_source for r in rows if r.multi_source is not None]),
-        "citation_precision": _mean_ci([r.citation_precision for r in rows]),
+        "citation_precision": _mean_ci(citing),
+        "citations_made": sum(r.citations_made for r in rows),
+        "abstention_rate": (sum(r.abstained for r in rows) / len(rows)) if rows else float("nan"),
         "null_recall": (tp / len(null_rows)) if null_rows else float("nan"),
         "null_precision": (tp / (tp + fp)) if (tp + fp) else float("nan"),
         "latency_p50": statistics.median(latencies) if latencies else float("nan"),
@@ -265,7 +359,7 @@ def _agg(rows: list[QueryResult]) -> dict[str, Any]:
 def _macro_overall(system: str, by_type: dict[str, dict[str, dict]], pooled: dict[str, Any]) -> dict[str, Any]:
     out = dict(pooled)
     for key, _ in METRIC_COLUMNS:
-        if key == "multi_source":
+        if key in {"multi_source", "citation_precision"}:
             continue
         means = [by_type[t][system][key][0] for t in by_type if system in by_type[t]]
         means = [m for m in means if not math.isnan(m)]
@@ -286,6 +380,9 @@ async def run(
     answer_mode_override: str | None = None,
     embedder_override: str | None = None,
     extraction_override: str | None = None,
+    kuzu_path_override: str | None = None,
+    source_map_override: str | None = None,
+    include_diagnostics: bool = True,
     purpose: str | None = None,
     rerun_reason: str | None = None,
     ledger_path: str | Path | None = DEFAULT_LEDGER_PATH,
@@ -373,9 +470,13 @@ async def run(
     source_map_file: Path | None = None
     source_check: dict[str, list[str]] | None = None
     if GRAPH_SYSTEMS & set(systems):
-        gateway = GraphGateway.from_eval_yaml(config_path, extraction_override=modes.extraction)
+        gateway = GraphGateway.from_eval_yaml(
+            config_path,
+            extraction_override=modes.extraction,
+            kuzu_path_override=kuzu_path_override,
+        )
         await gateway.__aenter__()
-        source_map_file = source_map_path(cfg)
+        source_map_file = Path(source_map_override) if source_map_override else source_map_path(cfg)
         if not source_map_file.exists():
             raise RuntimeError(f"graph systems need {source_map_file}; run `make build-graph` first")
         source_map = json.loads(source_map_file.read_text())
@@ -391,7 +492,10 @@ async def run(
             gateway=gateway,
             source_map=source_map,
         )
+        oracle = OracleDiagnosticRetriever(records, by_url) if include_diagnostics else None
+        diag_names = [DIAGNOSTIC_ABSTAIN, DIAGNOSTIC_ORACLE] if include_diagnostics else []
         rows: list[QueryResult] = []
+        diag_rows: list[QueryResult] = []
         for query_id, question in selected:
             for system in systems:
                 rows.append(
@@ -401,6 +505,22 @@ async def run(
                         question=question,
                         system=system,
                         retriever=retrievers[system],
+                        answerer=answerer,
+                        gate=gate,
+                        cfg=cfg,
+                        by_url=by_url,
+                        known_document_ids=known_document_ids,
+                        origin_map=origin_map,
+                    )
+                )
+            for dname in diag_names:
+                diag_rows.append(
+                    await _run_one(
+                        run_id=run_id,
+                        query_id=query_id,
+                        question=question,
+                        system=dname,
+                        retriever=oracle if dname == DIAGNOSTIC_ORACLE else None,
                         answerer=answerer,
                         gate=gate,
                         cfg=cfg,
@@ -424,6 +544,19 @@ async def run(
         for system in systems
     }
 
+    diag_by_type: dict[str, dict[str, dict]] = {}
+    diag_overall: dict[str, dict] = {}
+    if diag_rows:
+        for qtype in sorted({r.query_type for r in diag_rows}):
+            diag_by_type[qtype] = {
+                dname: _agg([r for r in diag_rows if r.system == dname and r.query_type == qtype])
+                for dname in diag_names
+            }
+        diag_overall = {
+            dname: _macro_overall(dname, diag_by_type, _agg([r for r in diag_rows if r.system == dname]))
+            for dname in diag_names
+        }
+
     embedder_name = getattr(embedder, "name", modes.embedder)
     mode = modes.answer_mode
     extraction = modes.extraction
@@ -436,6 +569,8 @@ async def run(
         "run_id": run_id,
         "split": split,
         "systems": systems,
+        "diagnostics": diag_names,
+        "pack_k": cfg.get("pack_k", 5),
         "n_questions": len(selected),
         "backend": gateway.backend if gateway is not None else None,
         "graph": gateway.graph_description if gateway is not None else None,
@@ -459,21 +594,32 @@ async def run(
         "non_default": non_default,
     }
     meta = dict(run_record)
-    data = {"meta": meta, "overall": overall, "by_type": by_type}
+    data = {
+        "meta": meta,
+        "overall": overall,
+        "by_type": by_type,
+        "diagnostics": {"overall": diag_overall, "by_type": diag_by_type},
+    }
 
     out_root = Path(output_dir or paths.get("results", "results"))
     run_dir = out_root / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "run_record.json").write_text(json.dumps(run_record, indent=2) + "\n")
     with (run_dir / "results.jsonl").open("w") as handle:
-        for row in rows:
+        for row in rows + diag_rows:
             handle.write(json.dumps(asdict(row)) + "\n")
     (run_dir / "report.md").write_text(render_report(data))
     _persist_sqlite(store, meta, rows)
     store.close()
     if ledger_path is not None:
         append_ledger_entry(meta, overall, ledger_path=ledger_path, purpose=purpose or split)
-    return {"run_id": run_id, "run_dir": str(run_dir), "meta": meta, "overall": overall}
+    return {
+        "run_id": run_id,
+        "run_dir": str(run_dir),
+        "meta": meta,
+        "overall": overall,
+        "diagnostics": {"overall": diag_overall, "by_type": diag_by_type},
+    }
 
 
 def _persist_sqlite(store: EvidenceStore, meta: dict[str, Any], rows: list[QueryResult]) -> None:
@@ -513,6 +659,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--answer-mode", choices=["llm", "stub"], default=None)
     parser.add_argument("--embedder", default=None)
     parser.add_argument("--extraction", choices=["llm", "regex"], default=None)
+    parser.add_argument("--kuzu-path", default=None)
+    parser.add_argument("--source-map", default=None)
+    parser.add_argument("--no-diagnostics", action="store_true")
     parser.add_argument("--purpose", default=None)
     parser.add_argument("--rerun-reason", default=None)
     args = parser.parse_args(argv)
@@ -530,6 +679,9 @@ def main(argv: list[str] | None = None) -> None:
             answer_mode_override=args.answer_mode,
             embedder_override=args.embedder,
             extraction_override=args.extraction,
+            kuzu_path_override=args.kuzu_path,
+            source_map_override=args.source_map,
+            include_diagnostics=not args.no_diagnostics,
             purpose=args.purpose,
             rerun_reason=args.rerun_reason,
         )

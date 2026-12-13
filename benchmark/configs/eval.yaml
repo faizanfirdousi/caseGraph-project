@@ -2,6 +2,7 @@
 
 seed: 42
 context_budget_tokens: 4000
+pack_k: 5
 rrf_k: 60
 chunk_size: 512
 chunk_overlap: 64
@@ -18,7 +19,7 @@ answer:
   mode: "llm"                         # llm | stub
   model: "gpt-4o-mini"                # pin before freeze; temperature always 0
   temperature: 0
-  prompt_version: "answer-v1"
+  prompt_version: "answer-v2"
 
 extraction:
   mode: "llm"                         # llm | regex

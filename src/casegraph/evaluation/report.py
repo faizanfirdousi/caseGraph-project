@@ -27,21 +27,32 @@ def _fmt_ci(metric: tuple[float, float, float] | None) -> str:
     return f"{value:.3f} [{lo:.3f}, {hi:.3f}]"
 
 
-def _fmt_scalar(value: float, digits: int = 3) -> str:
-    if value is None or _nan(value):
+def _fmt_scalar(value: float | None, digits: int = 3) -> str:
+    if value is None:
+        return "—"
+    if isinstance(value, int):
+        return str(value)
+    if _nan(value):
         return "—"
     return f"{value:.{digits}f}"
 
 
 def _table(systems: list[str], aggregates: dict[str, dict]) -> list[str]:
-    header = "| System | " + " | ".join(label for _, label in METRIC_COLUMNS) + " | Null-R | Null-P |"
-    sep = "| --- | " + " | ".join("---" for _ in METRIC_COLUMNS) + " | --- | --- |"
+    header = (
+        "| System | "
+        + " | ".join(label for _, label in METRIC_COLUMNS)
+        + " | Citations | Abst.% | Null-R | Null-P |"
+    )
+    sep = "| --- | " + " | ".join("---" for _ in METRIC_COLUMNS) + " | --- | --- | --- | --- |"
     lines = [header, sep]
     for system in systems:
         agg = aggregates.get(system)
         if agg is None:
             continue
         cells = [_fmt_ci(agg.get(key)) for key, _ in METRIC_COLUMNS]
+        cells.append(_fmt_scalar(agg.get("citations_made"), 0))
+        abst = agg.get("abstention_rate")
+        cells.append(f"{abst * 100:.1f}%" if abst is not None and not _nan(abst) else "—")
         cells.append(_fmt_scalar(agg.get("null_recall")))
         cells.append(_fmt_scalar(agg.get("null_precision")))
         lines.append(f"| {system} | " + " | ".join(cells) + " |")
@@ -55,7 +66,10 @@ def render_report(data: dict) -> str:
     lines.append(f"# CaseGraph evaluation report — split `{meta['split']}`")
     lines.append("")
     lines.append(f"- Run: `{meta['run_id']}`  ·  created {meta['created_at']}")
-    lines.append(f"- Systems: {', '.join(systems)}  ·  questions: {meta['n_questions']}")
+    lines.append(
+        f"- Systems: {', '.join(systems)}  ·  questions: {meta['n_questions']}"
+        f"  ·  pack_k: {meta.get('pack_k', 5)}"
+    )
     lines.append(
         f"- Backend: `{meta.get('backend') or '—'}`  ·  graph: `{meta.get('graph') or '—'}`"
     )
@@ -84,6 +98,7 @@ def render_report(data: dict) -> str:
     lines.append(
         "> Split is **self-defined** and stratified (MultiHop-RAG has no official split; Gate 0). "
         "Per-type samples are small, so per-type numbers are indicative, not conclusive. "
+        "Cit.Prec is computed strictly over answers that cite (`citations_made` shown separately). "
         "Null precision/recall count abstention as positive."
     )
     lines.append("")
@@ -96,10 +111,26 @@ def render_report(data: dict) -> str:
     lines.extend(_table(systems, data["overall"]))
     lines.append("")
 
+    diagnostics = data.get("diagnostics") or {}
+    diag_names = list((diagnostics.get("overall") or {}).keys())
+    if diag_names:
+        lines.append("## Diagnostics (diagnostic, not a system — excluded from rankings)")
+        lines.append("")
+        lines.extend(_table(diag_names, diagnostics["overall"]))
+        lines.append("")
+
     for qtype, aggregates in data["by_type"].items():
         lines.append(f"## Type: `{qtype}`")
         lines.append("")
-        lines.extend(_table(systems, aggregates))
+        merged = dict(aggregates)
+        diag_type = (diagnostics.get("by_type") or {}).get(qtype) or {}
+        labels = list(systems)
+        for dname in diag_names:
+            if dname in diag_type:
+                label = f"{dname} (diagnostic)"
+                merged[label] = diag_type[dname]
+                labels.append(label)
+        lines.extend(_table(labels, merged))
         lines.append("")
 
     lines.append("## Latency and cost")
@@ -112,6 +143,14 @@ def render_report(data: dict) -> str:
             continue
         lines.append(
             f"| {system} | {_fmt_scalar(agg.get('latency_p50'), 1)} | "
+            f"{_fmt_scalar(agg.get('latency_p95'), 1)} | {_fmt_scalar(agg.get('cost_mean'), 5)} |"
+        )
+    for dname in diag_names:
+        agg = diagnostics["overall"].get(dname)
+        if agg is None:
+            continue
+        lines.append(
+            f"| {dname} (diagnostic) | {_fmt_scalar(agg.get('latency_p50'), 1)} | "
             f"{_fmt_scalar(agg.get('latency_p95'), 1)} | {_fmt_scalar(agg.get('cost_mean'), 5)} |"
         )
     lines.append("")

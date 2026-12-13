@@ -42,50 +42,64 @@ def pack_candidates(
     budget_tokens: int = 4000,
     include_header: bool = True,
     origin_by_document: dict[str, str] | None = None,
+    max_documents: int | None = None,
 ) -> PackedContext:
     """Dedupe, header, round-robin across documents, stop at token budget.
 
     Near-duplicates collapse to the cluster origin when origin_by_document maps
-    document_id -> origin document_id.
+    document_id -> origin document_id. At most ``max_documents`` unique
+    canonical documents are packed when set (e.g. fixed K=5 comparability).
     """
     origin_by_document = origin_by_document or {}
 
-    # Collapse near-duplicates to origin; keep best score per document.
-    best: dict[str, PassageCandidate] = {}
-    notes: dict[str, str] = {}
-    for cand in candidates:
-        doc = origin_by_document.get(cand.document_id, cand.document_id)
-        if doc != cand.document_id:
-            notes[doc] = f"collapsed near-duplicate {cand.document_id} -> origin {doc}"
-        prev = best.get(doc)
-        if prev is None or cand.score > prev.score:
-            # Re-key candidate to origin document id for packing identity.
-            best[doc] = PassageCandidate(
-                document_id=doc,
-                version_id=cand.version_id,
-                passage_id=cand.passage_id,
-                text=cand.text,
-                score=cand.score,
-                publisher=cand.publisher,
-                published_at=cand.published_at,
-                hop=cand.hop,
-                path=cand.path,
-                system=cand.system,
-                extras=cand.extras,
-            )
-
-    # Group by document, preserve score order within document.
+    # Collapse near-duplicates to canonical origin document; preserve multiple
+    # distinct chunks per winning source document for round-robin packing.
     by_doc: dict[str, list[PassageCandidate]] = {}
-    for cand in sorted(best.values(), key=lambda c: c.score, reverse=True):
-        by_doc.setdefault(cand.document_id, []).append(cand)
+    chosen_source_doc: dict[str, str] = {}
+    best_score: dict[str, float] = {}
+    notes: dict[str, str] = {}
+    for cand in sorted(candidates, key=lambda c: c.score, reverse=True):
+        canonical = origin_by_document.get(cand.document_id, cand.document_id)
+        if canonical not in chosen_source_doc:
+            chosen_source_doc[canonical] = cand.document_id
+            best_score[canonical] = cand.score
+            if canonical != cand.document_id:
+                notes[canonical] = (
+                    f"collapsed near-duplicate {cand.document_id} -> origin {canonical}"
+                )
+        elif cand.document_id != chosen_source_doc[canonical]:
+            # Skip chunks from a second near-duplicate copy of the same cluster.
+            continue
 
-    # Round-robin across documents.
-    doc_order = sorted(by_doc.keys(), key=lambda d: by_doc[d][0].score, reverse=True)
+        rekeyed = PassageCandidate(
+            document_id=canonical,
+            version_id=cand.version_id,
+            passage_id=cand.passage_id,
+            text=cand.text,
+            score=cand.score,
+            publisher=cand.publisher,
+            published_at=cand.published_at,
+            hop=cand.hop,
+            path=cand.path,
+            system=cand.system,
+            extras=cand.extras,
+        )
+        by_doc.setdefault(canonical, []).append(rekeyed)
+
+    # Round-robin across top documents (capped at max_documents if provided).
+    doc_order = sorted(by_doc.keys(), key=lambda d: best_score[d], reverse=True)
+    if max_documents is not None:
+        doc_order = doc_order[:max_documents]
+        if len(by_doc) > max_documents:
+            truncated = True
+        else:
+            truncated = False
+    else:
+        truncated = False
     queues = {d: list(by_doc[d]) for d in doc_order}
 
     packed: list[PackedPassage] = []
     tokens = 0
-    truncated = False
     seen_passages: set[str] = set()
 
     while doc_order:
