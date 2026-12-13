@@ -38,11 +38,23 @@ HydraDB token default: `local-development-token-32-bytes` (or set `HYDRADB_TOKEN
 ## Layout
 
 ```
-src/casegraph/   ingestion | graph | retrieval | reasoning | evaluation | storage | api
-app/             Streamlit demo (P2)
+src/casegraph/   ingestion | graph | retrieval | reasoning | evaluation | storage | workspaces | api
+app/static/      Prebuilt static workspace UI (Ask & Verify, Snapshots & Diff, Discrepancies)
 eval/data/       splits.json
-docs/gate0.md    verified vs assumed SelfGraph/HydraDB facts
+benchmark/       PROTOCOL.md, LEDGER.md, configs/eval.yaml, scripts/run.sh
+docs/            gate0.md, DEPLOY.md, PRODUCT_PLAN.md, DECISIONS.md
 ```
+
+## Product Workspaces (Phase 1)
+
+Run the multi-workspace server locally:
+```bash
+CASEGRAPH_BACKEND=kuzu .venv/bin/uvicorn casegraph.api.main:app --host 127.0.0.1 --port 8000
+# Open http://127.0.0.1:8000/
+```
+* Registry lives in `data/workspaces/registry.sqlite`; each new workspace uses `data/workspaces/<workspace_id>/{evidence.sqlite, graph.kuzu, uploads/, exports/}`.
+* Embedded Kuzu allows one writer per workspace; `WorkspaceManager` maintains a per-handle lock and an LRU cache (`CASEGRAPH_MAX_OPEN_WORKSPACES`, default `3`).
+* Legacy `CASEGRAPH_WORKSPACE_DIR` is registered in-place on an empty registry as `"Port Meridian (fictional demo)"`.
 
 ## Spec
 

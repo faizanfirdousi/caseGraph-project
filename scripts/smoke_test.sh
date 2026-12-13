@@ -45,7 +45,7 @@ assert r_df.status_code == 200 and len(r_df.json()["added"]) >= 1
 r_dc = httpx.get(f"{base}/discrepancies", timeout=5.0)
 assert r_dc.status_code == 200 and len(r_dc.json()["discrepancies"]) >= 3
 
-r_ask = httpx.post(f"{base}/ask", json={"question": "How many shipping containers were damaged at Port Meridian?"}, timeout=15.0)
+r_ask = httpx.post(f"{base}/ask", json={"question": "How many shipping containers were damaged at Port Meridian?"}, timeout=30.0)
 assert r_ask.status_code == 200 and "answer" in r_ask.json()
 print("smoke_test PASS:", {"healthz": hz, "diff_added": len(r_df.json()["added"]), "discrepancies": len(r_dc.json()["discrepancies"]), "ask_status": r_ask.json()["status"]})
 PY
