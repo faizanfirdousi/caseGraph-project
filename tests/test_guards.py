@@ -13,6 +13,7 @@ from casegraph.config import (
     StubNotAllowedError,
     enforce_stub_policy,
     require_api_key,
+    resolve_default_model,
     resolve_modes,
 )
 from casegraph.evaluation.gates import FreezeGateError, verify_test_split_gate
@@ -213,3 +214,15 @@ def test_g3_append_ledger_entry(tmp_path: Path) -> None:
     assert "dev-baseline" in text
     assert "A:0.710 D:0.780" in text
     assert "NOT RESULTS" not in text
+
+
+def test_resolve_default_model_prefers_gemini_when_present(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_api_key(monkeypatch)
+    for var in ("OPENROUTER_API_KEY", "GROQ_API_KEY", "CASEGRAPH_MODEL"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "dummy-gemini")
+    monkeypatch.setattr("casegraph.config.dotenv_values", lambda *_a, **_kw: {"GEMINI_API_KEY": "dummy-gemini"})
+    assert resolve_default_model() == "gemini/gemini-3.5-flash-lite"
+
+    monkeypatch.setenv("CASEGRAPH_MODEL", "groq/openai/gpt-oss-120b")
+    assert resolve_default_model() == "groq/openai/gpt-oss-120b"

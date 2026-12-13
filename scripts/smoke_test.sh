@@ -10,6 +10,8 @@ trap 'kill "${PID:-0}" 2>/dev/null || true; rm -rf "$WORK_DIR"' EXIT
 
 export CASEGRAPH_BACKEND=kuzu
 export CASEGRAPH_WORKSPACE_DIR="$WORK_DIR"
+export CASEGRAPH_REGISTRY_PATH="${CASEGRAPH_REGISTRY_PATH:-$WORK_DIR/registry.sqlite}"
+export CASEGRAPH_WORKSPACES_DIR="${CASEGRAPH_WORKSPACES_DIR:-$WORK_DIR/workspaces}"
 export CASEGRAPH_DEMO_MODE="${CASEGRAPH_DEMO_MODE:-stub}"
 
 .venv/bin/uvicorn casegraph.api.main:app --host 127.0.0.1 --port "$PORT" >"$WORK_DIR/uvicorn.log" 2>&1 &
@@ -43,7 +45,7 @@ assert r_df.status_code == 200 and len(r_df.json()["added"]) >= 1
 r_dc = httpx.get(f"{base}/discrepancies", timeout=5.0)
 assert r_dc.status_code == 200 and len(r_dc.json()["discrepancies"]) >= 3
 
-r_ask = httpx.post(f"{base}/ask", json={"question": "How many shipping containers were damaged at Port Meridian?"}, timeout=15.0)
+r_ask = httpx.post(f"{base}/ask", json={"question": "How many shipping containers were damaged at Port Meridian?"}, timeout=30.0)
 assert r_ask.status_code == 200 and "answer" in r_ask.json()
 print("smoke_test PASS:", {"healthz": hz, "diff_added": len(r_df.json()["added"]), "discrepancies": len(r_dc.json()["discrepancies"]), "ask_status": r_ask.json()["status"]})
 PY

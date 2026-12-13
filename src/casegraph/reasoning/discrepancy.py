@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import hashlib
+import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from itertools import combinations
 from typing import Any
 
-from casegraph.ingestion.extract import JSONLLMClient
+from casegraph.ingestion.extract import BudgetExceededError, JobCancelledError, JSONLLMClient
 from casegraph.storage.sqlite import EvidenceStore
+from casegraph.workspaces.costs import estimate_tokens
 
 COMPARABLE_SLOTS = frozenset({"numeric", "temporal", "attribution"})
 VALID_VERDICTS = frozenset({"compatible", "differs", "unclear", "corrected_by_later_statement"})
@@ -134,13 +137,8 @@ def _discrepancy_id(key_a: str, key_b: str) -> str:
     return hashlib.sha256(f"{lo}|{hi}".encode()).hexdigest()[:24]
 
 
-def adjudicate_pair(
-    llm: JSONLLMClient,
-    a: ClaimWithCluster,
-    b: ClaimWithCluster,
-) -> tuple[str, str]:
-    """Ask the LLM judge only on the two quotes + metadata."""
-    user_prompt = (
+def _format_adjudicate_prompt(a: ClaimWithCluster, b: ClaimWithCluster) -> str:
+    return (
         f"Subject: {a.subject_id} | Predicate: {a.predicate} | Slot: {a.slot_type}\n\n"
         f"Claim A:\n"
         f"  publisher: {a.publisher}\n"
@@ -155,11 +153,37 @@ def adjudicate_pair(
         f"  value_raw: {b.value_raw} (norm={b.value_norm})\n"
         f"  quote: {b.quote}\n"
     )
-    resp = llm.complete_json(system=ADJUDICATE_SYSTEM_PROMPT, user=user_prompt)
+
+
+def _adjudicate_pair_with_usage(
+    llm: JSONLLMClient,
+    a: ClaimWithCluster,
+    b: ClaimWithCluster,
+) -> tuple[str, str, int, int]:
+    """Ask the LLM judge only on the two quotes + metadata, returning token usage too."""
+    user_prompt = _format_adjudicate_prompt(a, b)
+    if hasattr(llm, "complete_json_with_usage"):
+        resp, in_tok, out_tok = llm.complete_json_with_usage(  # type: ignore[attr-defined]
+            system=ADJUDICATE_SYSTEM_PROMPT, user=user_prompt
+        )
+    else:
+        resp = llm.complete_json(system=ADJUDICATE_SYSTEM_PROMPT, user=user_prompt)
+        in_tok = estimate_tokens(ADJUDICATE_SYSTEM_PROMPT + "\n" + user_prompt)
+        out_tok = estimate_tokens(json.dumps(resp))
     verdict = str(resp.get("verdict") or "unclear").strip()
     if verdict not in VALID_VERDICTS:
         verdict = "unclear"
     explanation = str(resp.get("explanation") or "").strip() or "No explanation provided."
+    return verdict, explanation, in_tok, out_tok
+
+
+def adjudicate_pair(
+    llm: JSONLLMClient,
+    a: ClaimWithCluster,
+    b: ClaimWithCluster,
+) -> tuple[str, str]:
+    """Ask the LLM judge only on the two quotes + metadata."""
+    verdict, explanation, _in_tok, _out_tok = _adjudicate_pair_with_usage(llm, a, b)
     return verdict, explanation
 
 
@@ -168,11 +192,18 @@ def detect_and_store_discrepancies(
     *,
     llm: JSONLLMClient,
     known_at: str | None = None,
+    max_llm_calls: int | None = None,
+    calls_used_out: list[int] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+    before_llm_call: Callable[[str, str, str, str], Any] | None = None,
+    on_llm_usage: Callable[[str, str | None, str, int, int, Any], None] | None = None,
+    on_llm_abort: Callable[[Any], None] | None = None,
 ) -> list[DiscrepancyRecord]:
-    """Run trigger rule + LLM adjudication, persisting non-compatible discrepancies as unreviewed."""
+    """Run trigger rule + LLM adjudication, caching verdicts by claim pair in llm_cache."""
     pairs = find_candidate_pairs(store, known_at=known_at)
     now = datetime.now(UTC).isoformat(timespec="seconds")
     stored: list[DiscrepancyRecord] = []
+    calls_used = 0
 
     for a, b in pairs:
         did = _discrepancy_id(a.claim_key, b.claim_key)
@@ -199,7 +230,45 @@ def detect_and_store_discrepancies(
             )
             continue
 
-        verdict, explanation = adjudicate_pair(llm, a, b)
+        lo_ck, hi_ck = sorted((a.claim_key, b.claim_key))
+        pair_cache_key = f"adjudicate-v1|{lo_ck}|{hi_ck}|{llm.model}"
+        cached = store.execute(
+            "SELECT response FROM llm_cache WHERE cache_key = ?", (pair_cache_key,)
+        ).fetchone()
+        if cached is not None:
+            parsed = json.loads(cached["response"])
+            verdict = str(parsed.get("verdict") or "unclear")
+            explanation = str(parsed.get("explanation") or "")
+        else:
+            if cancel_check is not None and cancel_check():
+                if calls_used_out is not None:
+                    calls_used_out.append(calls_used)
+                raise JobCancelledError("cancelled")
+            if max_llm_calls is not None and calls_used >= max_llm_calls:
+                if calls_used_out is not None:
+                    calls_used_out.append(calls_used)
+                raise BudgetExceededError("budget_exceeded")
+            adj_prompt = _format_adjudicate_prompt(a, b)
+            res_tok = (
+                before_llm_call("adjudication", llm.model, ADJUDICATE_SYSTEM_PROMPT, adj_prompt)
+                if before_llm_call is not None
+                else None
+            )
+            calls_used += 1
+            try:
+                verdict, explanation, in_tok, out_tok = _adjudicate_pair_with_usage(llm, a, b)
+            except Exception:
+                if on_llm_abort is not None and res_tok is not None:
+                    on_llm_abort(res_tok)
+                raise
+            if on_llm_usage is not None:
+                on_llm_usage("adjudication", None, llm.model, in_tok, out_tok, res_tok)
+            store.execute(
+                "INSERT OR REPLACE INTO llm_cache(cache_key, response, model, created_at) VALUES (?,?,?,?)",
+                (pair_cache_key, json.dumps({"verdict": verdict, "explanation": explanation}), llm.model, now),
+            )
+            store.commit()
+
         if verdict == "compatible":
             # Compatible pairs (e.g. complementary police vs witness observations) are not flagged.
             continue
@@ -230,6 +299,8 @@ def detect_and_store_discrepancies(
                 created_at=now,
             )
         )
+    if calls_used_out is not None:
+        calls_used_out.append(calls_used)
     return stored
 
 

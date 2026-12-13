@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 
 VALID_ANSWER_MODES = {"llm", "stub"}
 VALID_EXTRACTION_MODES = {"llm", "regex"}
@@ -25,6 +25,14 @@ class MissingCredentialsError(RuntimeError):
 
 class StubNotAllowedError(RuntimeError):
     """Raised when stub/hashing/regex components are used without --allow-stub."""
+
+
+class BudgetExceededError(RuntimeError):
+    """Raised when a job or call exceeds its max_llm_calls or spend_cap_usd."""
+
+
+class UnknownModelPriceError(RuntimeError):
+    """Raised when a workspace has spend_cap_usd set and the model price is unknown."""
 
 
 def load_env(env_path: str | Path = ".env") -> None:
@@ -56,6 +64,36 @@ def require_api_key(component: str, model: str = "") -> str:
 def require_openai_api_key(component: str) -> str:
     """Backward-compatible wrapper requiring OPENAI_API_KEY."""
     return require_api_key(component, model="")
+
+
+_PROVIDER_DEFAULTS: tuple[tuple[str, str], ...] = (
+    ("OPENAI_API_KEY", "gpt-4o-mini"),
+    ("GEMINI_API_KEY", "gemini/gemini-3.5-flash-lite"),
+    ("OPENROUTER_API_KEY", "openrouter/openai/gpt-4o-mini"),
+    ("GROQ_API_KEY", "groq/openai/gpt-oss-120b"),
+)
+
+
+def has_any_api_key() -> bool:
+    """Return True if any supported LLM provider API key is present after load_env()."""
+    load_env()
+    return any(bool(os.environ.get(env_var, "").strip()) for env_var, _ in _PROVIDER_DEFAULTS)
+
+
+def resolve_default_model() -> str:
+    """Resolve CASEGRAPH_MODEL or the active provider's default model (preferring .env keys)."""
+    load_env()
+    explicit = os.environ.get("CASEGRAPH_MODEL", "").strip()
+    if explicit:
+        return explicit
+    env_file_vals = dotenv_values(".env") if Path(".env").exists() else {}
+    for env_var, model in _PROVIDER_DEFAULTS:
+        if os.environ.get(env_var, "").strip() and (env_file_vals.get(env_var) or "").strip():
+            return model
+    for env_var, model in _PROVIDER_DEFAULTS:
+        if os.environ.get(env_var, "").strip():
+            return model
+    return "gpt-4o-mini"
 
 
 @dataclass(frozen=True)

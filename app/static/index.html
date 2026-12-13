@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>CaseGraph — FICTIONAL Evidence Workspace</title>
+  <title>CaseGraph — Evidence Workspace</title>
   <style>
     :root {
       --bg: #0f141b;
@@ -26,8 +26,11 @@
       background: #422b09; border-bottom: 2px solid var(--warn); color: #ffd996;
       padding: 8px 18px; font-weight: 600; font-size: 0.9rem; letter-spacing: 0.02em;
     }
+    .banner.real {
+      background: #13253a; border-bottom-color: var(--accent); color: #cfe6ff;
+    }
     .wrap { max-width: 1080px; margin: 0 auto; padding: 20px 18px 48px; }
-    header { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+    header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 16px; }
     h1 { margin: 0; font-size: 1.45rem; }
     .meta { color: var(--muted); font-size: 0.85rem; }
     .tabs { display: flex; gap: 8px; margin-bottom: 16px; border-bottom: 1px solid var(--border); padding-bottom: 10px; }
@@ -41,13 +44,15 @@
       padding: 16px; margin-bottom: 14px;
     }
     .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
-    input, select, button {
+    input, select, textarea, button {
       background: #0e141d; color: var(--text); border: 1px solid var(--border);
       border-radius: 6px; padding: 9px 11px; font-size: 0.95rem;
     }
     input[type="text"] { flex: 1; min-width: 240px; }
+    textarea { width: 100%; font-family: inherit; resize: vertical; }
     button { background: var(--accent); color: #071320; font-weight: 700; border: none; cursor: pointer; }
     button.secondary { background: #222d3d; color: var(--text); border: 1px solid var(--border); font-weight: 600; }
+    button.danger { background: #3b1c1f; color: #ffb3b3; border: 1px solid #75343b; font-weight: 600; }
     .badge {
       display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 0.78rem;
       font-weight: 700; text-transform: uppercase; background: #263345; color: var(--text);
@@ -61,10 +66,43 @@
     .signal strong { display: block; color: var(--muted); font-size: 0.75rem; text-transform: uppercase; margin-bottom: 4px; }
     .quote-box { background: #101720; border-left: 3px solid var(--accent); padding: 10px 12px; margin-top: 8px; border-radius: 4px; }
     mark { background: var(--mark); color: var(--text); padding: 1px 3px; border-radius: 3px; }
-    .hidden { display: none; }
+    .hidden { display: none !important; }
     .side { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
     @media (max-width: 720px) { .side { grid-template-columns: 1fr; } }
-    pre { white-space: pre-wrap; font-family: inherit; margin: 6px 0 0; font-size: 0.9rem; }
+    .modal-backdrop {
+      position: fixed; inset: 0; background: rgba(5, 9, 14, 0.72);
+      display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 50;
+    }
+    .modal {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+      padding: 18px; width: 100%; max-width: 460px;
+    }
+    .modal h2 { margin: 0 0 12px; font-size: 1.15rem; }
+    .field { margin-bottom: 12px; }
+    .field label { display: block; font-size: 0.85rem; color: var(--muted); margin-bottom: 4px; }
+    .field input, .field textarea { width: 100%; }
+    .modal.wide { max-width: 740px; max-height: 90vh; overflow-y: auto; }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+    th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { color: var(--muted); font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.03em; }
+    .progress-track { width: 100%; height: 10px; background: #0e141d; border-radius: 999px; overflow: hidden; border: 1px solid var(--border); margin: 8px 0; }
+    .progress-fill { height: 100%; background: var(--accent); transition: width 0.25s ease; }
+    .paste-item { border: 1px solid var(--border); border-radius: 6px; padding: 12px; margin-bottom: 10px; background: #121822; }
+    .badge.ok { background: rgba(46, 204, 113, 0.2); color: var(--ok); }
+    .badge.dup { background: rgba(147, 161, 181, 0.2); color: var(--muted); }
+    .badge.err { background: rgba(231, 76, 60, 0.2); color: var(--bad); }
+    .reader-grid { display: grid; grid-template-columns: 1.55fr 1fr; gap: 14px; align-items: start; }
+    @media (max-width: 860px) { .reader-grid { grid-template-columns: 1fr; } }
+    .reader-body { background: #10161f; border: 1px solid var(--border); border-radius: 6px; padding: 14px; white-space: pre-wrap; max-height: 560px; overflow-y: auto; font-size: 0.94rem; line-height: 1.65; }
+    .reader-margin { max-height: 560px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
+    .doc-mark { background: rgba(243, 156, 18, 0.28); color: var(--text); border-radius: 3px; cursor: pointer; padding: 1px 0; }
+    .doc-mark.overlap { background: rgba(79, 163, 255, 0.32); text-decoration: underline dotted var(--accent); }
+    .doc-mark.active { outline: 2px solid var(--accent); background: rgba(79, 163, 255, 0.45); }
+    .claim-card { background: #111822; border: 1px solid var(--border); border-radius: 6px; padding: 10px; cursor: pointer; font-size: 0.86rem; }
+    .claim-card.active { border-color: var(--accent); background: #152233; }
+    tr.doc-row { cursor: pointer; }
+    tr.doc-row:hover { background: #1c2635; }
   </style>
 </head>
 <body>
@@ -75,10 +113,37 @@
         <h1>CaseGraph Evidence Workspace</h1>
         <div class="meta" id="health-meta">Connecting...</div>
       </div>
+      <div class="row">
+        <label class="meta" for="ws-select">Case:</label>
+        <select id="ws-select" aria-label="Workspace selector"></select>
+        <button id="new-ws-btn">+ New case</button>
+        <button class="secondary" id="open-ingest-btn">+ Add articles</button>
+        <button class="secondary" id="load-sample-btn">Load sample case</button>
+        <button class="secondary" id="export-ws-btn">Export ZIP</button>
+        <button class="danger" id="archive-ws-btn">Archive</button>
+      </div>
     </header>
+
+    <div id="ingest-disabled-note" class="card hidden" style="border-color:var(--warn);">
+      <span class="badge partially_supported">Ingest Disabled</span>
+      <span class="meta" style="margin-left:8px;">Set <code>CASEGRAPH_INGEST_ENABLED=true</code> when starting the server to add articles or load a sample case.</span>
+    </div>
+
+    <div id="active-job-panel" class="card hidden"></div>
+
+    <div id="empty-case-cta" class="card hidden" style="text-align:center; padding:26px 18px;">
+      <h2 style="margin-top:0;">Add your first articles</h2>
+      <p class="meta" style="max-width:560px; margin:0 auto 16px;">This case workspace does not have any ingested articles yet. Choose how you want to add evidence:</p>
+      <div class="row" style="justify-content:center;">
+        <button id="cta-paste-btn">Paste articles</button>
+        <button class="secondary" id="cta-upload-btn">Upload files (.txt/.md/.json/.html)</button>
+        <button class="secondary" id="cta-sample-btn">Load sample case</button>
+      </div>
+    </div>
 
     <div class="tabs">
       <button class="tab active" data-tab="ask">Ask &amp; Verify</button>
+      <button class="tab" data-tab="documents">Documents</button>
       <button class="tab" data-tab="snapshots">Snapshots &amp; Diff</button>
       <button class="tab" data-tab="discrepancies">Discrepancies</button>
     </div>
@@ -86,19 +151,33 @@
     <section id="tab-ask">
       <div class="card">
         <div class="row">
-          <input id="q-input" type="text" value="How many shipping containers were damaged at Port Meridian?" placeholder="Ask a question..." />
+          <input id="q-input" type="text" value="" placeholder="Ask a verified question about this case..." />
           <select id="snap-select"><option value="">Latest snapshot</option></select>
           <input id="asof-input" type="text" placeholder="as_of (optional ISO date)" style="max-width:190px; flex:0 1 190px;" />
           <button id="ask-btn">Ask</button>
         </div>
-        <div class="row" style="margin-top:8px;">
-          <span class="meta">Examples:</span>
+        <div id="fictional-examples" class="row hidden" style="margin-top:8px;">
+          <span class="meta">Sample questions:</span>
           <button class="secondary ex-q" data-q="How many shipping containers were damaged at Port Meridian?">Damaged containers</button>
           <button class="secondary ex-q" data-q="What did Harbour Police and the eyewitness report about Berth 7?">Police vs eyewitness</button>
           <button class="secondary ex-q" data-q="What was the crane operator union pension contribution rate in 2019?">Unanswerable test</button>
         </div>
       </div>
       <div id="ask-result"></div>
+    </section>
+
+    <section id="tab-documents" class="hidden">
+      <div class="card">
+        <div class="row" style="justify-content:space-between; margin-bottom:10px;">
+          <div>
+            <strong>Case Documents</strong>
+            <span class="meta" id="docs-count-meta" style="margin-left:8px;"></span>
+          </div>
+          <button class="secondary" id="docs-add-btn">+ Add articles</button>
+        </div>
+        <div id="docs-table-wrap" class="table-wrap"></div>
+      </div>
+      <div id="doc-reader-panel" class="card hidden"></div>
     </section>
 
     <section id="tab-snapshots" class="hidden">
@@ -117,164 +196,90 @@
     </section>
   </div>
 
-  <script>
-    function esc(s) {
-      return String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
-    }
-    document.querySelectorAll(".tab").forEach(btn => {
-      btn.addEventListener("click", () => {
-        document.querySelectorAll(".tab").forEach(b => b.classList.remove("active"));
-        btn.classList.add("active");
-        ["ask", "snapshots", "discrepancies"].forEach(t => {
-          document.getElementById("tab-" + t).classList.toggle("hidden", btn.dataset.tab !== t);
-        });
-        if (btn.dataset.tab === "discrepancies") loadDiscrepancies();
-      });
-    });
-    document.querySelectorAll(".ex-q").forEach(btn => {
-      btn.addEventListener("click", () => {
-        document.getElementById("q-input").value = btn.dataset.q;
-        runAsk();
-      });
-    });
+  <div id="new-ws-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="new-ws-title">
+    <div class="modal">
+      <h2 id="new-ws-title">Create New Case Workspace</h2>
+      <div class="field">
+        <label for="new-ws-name">Case name</label>
+        <input id="new-ws-name" type="text" placeholder="e.g. Rivergate Freight Incident" />
+      </div>
+      <div class="field">
+        <label for="new-ws-desc">Description (optional)</label>
+        <textarea id="new-ws-desc" rows="3" placeholder="Brief scope of this investigation"></textarea>
+      </div>
+      <div id="new-ws-err" class="meta" style="color:var(--bad); margin-bottom:10px;"></div>
+      <div class="row" style="justify-content:flex-end;">
+        <button class="secondary" id="new-ws-cancel">Cancel</button>
+        <button id="new-ws-submit">Create</button>
+      </div>
+    </div>
+  </div>
 
-    async function init() {
-      const h = await (await fetch("/healthz")).json();
-      document.getElementById("notice-banner").textContent = h.notice || "FICTIONAL INCIDENT WORKSPACE";
-      document.getElementById("health-meta").textContent =
-        `backend=${h.backend} · answer_mode=${h.answer_mode} · snapshots=${h.snapshots} · discrepancies=${h.discrepancies}`;
+  <div id="ingest-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="ingest-modal-title">
+    <div class="modal wide">
+      <div class="row" style="justify-content:space-between; margin-bottom:10px;">
+        <h2 id="ingest-modal-title" style="margin:0;">Add Articles to Case</h2>
+        <button class="secondary" id="ingest-close-btn">Close</button>
+      </div>
+      <div class="tabs" style="margin-bottom:12px;">
+        <button class="tab active" id="mode-paste-btn">Paste</button>
+        <button class="tab" id="mode-upload-btn">Upload files</button>
+        <button class="tab" id="mode-fetch-btn">Fetch URL</button>
+      </div>
 
-      const snaps = (await (await fetch("/snapshots")).json()).snapshots || [];
-      const snapSel = document.getElementById("snap-select");
-      const sinceSel = document.getElementById("diff-since");
-      const untilSel = document.getElementById("diff-until");
-      snaps.forEach((s, idx) => {
-        const label = `${s.known_at} (${s.n_documents} docs, ${s.n_claims} claims)`;
-        snapSel.add(new Option(label, s.known_at));
-        sinceSel.add(new Option(label, s.known_at));
-        untilSel.add(new Option(label, s.known_at));
-        if (idx === 0) sinceSel.value = s.known_at;
-        if (idx === snaps.length - 1) untilSel.value = s.known_at;
-      });
-    }
+      <div id="ingest-paste-pane">
+        <div id="paste-items-list"></div>
+        <button class="secondary" id="add-paste-row-btn">+ Add another article</button>
+      </div>
 
-    async function runAsk() {
-      const question = document.getElementById("q-input").value.trim();
-      const known_at = document.getElementById("snap-select").value || null;
-      const as_of = document.getElementById("asof-input").value.trim() || null;
-      const box = document.getElementById("ask-result");
-      box.innerHTML = `<div class="card">Running retrieval &amp; citation verifier...</div>`;
-      const res = await fetch("/ask", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ question, known_at, as_of }),
-      });
-      const data = await res.json();
-      const sig = data.confidence_signals || {};
-      const claimsHtml = (data.claims || []).map(c => `
-        <div class="quote-box">
-          <div class="meta">${esc(c.document_id.slice(0, 12))} · ${esc(c.published_at || "?")} · <strong style="color:var(--ok)">VERIFIED QUOTE</strong></div>
-          <div><strong>${esc(c.text)}</strong></div>
-          <div><mark>${esc(c.quote)}</mark></div>
-        </div>
-      `).join("") || `<div class="meta" style="margin-top:8px;">No verified quotes emitted.</div>`;
-
-      const unknownsHtml = (data.unknowns || []).length
-        ? `<div style="margin-top:10px;"><strong>Unknowns:</strong><ul>${data.unknowns.map(u => `<li>${esc(u)}</li>`).join("")}</ul></div>`
-        : "";
-
-      const brokenHtml = data.broken_chain
-        ? `<div class="quote-box" style="border-left-color:var(--bad);"><strong>Broken evidence chain:</strong> ${esc(data.broken_chain.reason)} (missing: ${esc((data.broken_chain.ungrounded_terms || []).join(", "))})</div>`
-        : "";
-
-      box.innerHTML = `
-        <div class="card">
-          <div class="row" style="justify-content:space-between;">
-            <span class="badge ${esc(data.status)}">${esc(data.status)}</span>
-            <span class="badge indep">${esc((data.independence || {}).badge || "")}</span>
-          </div>
-          <h2 style="margin:12px 0 6px;">${esc(data.answer)}</h2>
-          <div class="grid4">
-            <div class="signal"><strong>Retrieval</strong>${esc(sig.retrieval?.documents_packed ?? 0)} docs · top=${esc(sig.retrieval?.top_score ?? 0)}</div>
-            <div class="signal"><strong>Extraction</strong>mean conf=${esc(sig.extraction?.mean_confidence ?? "n/a")}</div>
-            <div class="signal"><strong>Source Independence</strong>${esc(sig.source?.articles ?? 0)} articles / ${esc(sig.source?.independent_clusters ?? 0)} clusters</div>
-            <div class="signal"><strong>Quote Support</strong>${esc(sig.support?.verified_claims ?? 0)} verified / ${esc(sig.support?.rejected_claims ?? 0)} rejected</div>
-          </div>
-          ${brokenHtml}
-          <div><strong>Verified Citations</strong>${claimsHtml}</div>
-          ${unknownsHtml}
-        </div>
-      `;
-    }
-
-    async function runDiff() {
-      const since = document.getElementById("diff-since").value;
-      const until = document.getElementById("diff-until").value;
-      const res = await fetch(`/diff?since=${encodeURIComponent(since)}&until=${encodeURIComponent(until)}`);
-      const d = await res.json();
-      const added = (d.added || []).map(c =>
-        `<div class="quote-box" style="border-left-color:var(--ok);"><strong>${esc(c.subject_id)} · ${esc(c.predicate)}</strong> = ${esc(c.value_raw)}<div class="meta">${esc(c.publisher)} — "${esc(c.quote)}"</div></div>`
-      ).join("") || `<div class="meta">None</div>`;
-      const retired = (d.retired || []).map(c =>
-        `<div class="quote-box" style="border-left-color:var(--muted);">${esc(c.subject_id)} · ${esc(c.predicate)} = ${esc(c.value_raw)}</div>`
-      ).join("") || `<div class="meta">None</div>`;
-      document.getElementById("diff-result").innerHTML = `
-        <div class="card">
-          <h3>Added claims (${(d.added || []).length})</h3>${added}
-          <h3 style="margin-top:16px;">Retired claims (${(d.retired || []).length})</h3>${retired}
-        </div>
-      `;
-    }
-
-    async function loadDiscrepancies() {
-      const data = await (await fetch("/discrepancies")).json();
-      const items = data.discrepancies || [];
-      document.getElementById("disc-list").innerHTML = items.map(d => `
-        <div class="card">
-          <div class="row" style="justify-content:space-between;">
-            <strong>${esc(d.subject_id)} · ${esc(d.predicate)}</strong>
-            <div>
-              <span class="badge partially_supported">${esc(d.verdict)}</span>
-              <span class="badge">${esc(d.review_status)}</span>
-            </div>
-          </div>
-          <p class="meta">${esc(d.explanation)}</p>
-          <div class="side">
-            <div class="quote-box">
-              <div class="meta">${esc(d.claim_a?.publisher)} · ${esc(d.claim_a?.published_at)}</div>
-              <div><strong>${esc(d.claim_a?.value_raw)}</strong></div>
-              <div>"${esc(d.claim_a?.quote)}"</div>
-            </div>
-            <div class="quote-box">
-              <div class="meta">${esc(d.claim_b?.publisher)} · ${esc(d.claim_b?.published_at)}</div>
-              <div><strong>${esc(d.claim_b?.value_raw)}</strong></div>
-              <div>"${esc(d.claim_b?.quote)}"</div>
-            </div>
-          </div>
-          <div class="row" style="margin-top:10px;">
-            <button class="secondary rev-btn" data-id="${esc(d.discrepancy_id)}" data-st="confirmed">Confirm</button>
-            <button class="secondary rev-btn" data-id="${esc(d.discrepancy_id)}" data-st="dismissed">Dismiss</button>
-            <button class="secondary rev-btn" data-id="${esc(d.discrepancy_id)}" data-st="needs_evidence">Needs evidence</button>
+      <div id="ingest-fetch-pane" class="hidden">
+        <div class="field">
+          <label for="fetch-url-input">Article URL (http/https; ports 80/443; private/local IPs blocked)</label>
+          <div class="row">
+            <input id="fetch-url-input" type="text" placeholder="https://example.org/news/article" />
+            <button type="button" id="fetch-url-btn">Fetch &amp; Edit Draft</button>
           </div>
         </div>
-      `).join("") || `<div class="card">No discrepancies detected.</div>`;
+        <div class="meta">Fetched content opens as an editable draft so you can verify title, publisher, and published date before previewing or ingesting.</div>
+      </div>
 
-      document.querySelectorAll(".rev-btn").forEach(btn => {
-        btn.addEventListener("click", async () => {
-          await fetch(`/discrepancies/${encodeURIComponent(btn.dataset.id)}/reviews`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ status: btn.dataset.st }),
-          });
-          loadDiscrepancies();
-        });
-      });
-    }
+      <div id="ingest-upload-pane" class="hidden">
+        <div class="field">
+          <label for="upload-files-input">Select files (.txt, .md, .json, .html, .pdf; max 5 MB total, PDF max 100 pages)</label>
+          <input id="upload-files-input" type="file" multiple accept=".txt,.md,.json,.html,.htm,.pdf" />
+        </div>
+        <div class="side">
+          <div class="field">
+            <label for="upload-title">Default title (optional; metadata or filename used if blank)</label>
+            <input id="upload-title" type="text" placeholder="Optional override title" />
+          </div>
+          <div class="field">
+            <label for="upload-publisher">Default publisher (required for .txt/.md/.html/.pdf)</label>
+            <input id="upload-publisher" type="text" placeholder="e.g. Harbor Dispatch" />
+          </div>
+        </div>
+        <div class="side">
+          <div class="field">
+            <label for="upload-published-at">Default published date (ISO, required for .txt/.md/.html/.pdf)</label>
+            <input id="upload-published-at" type="text" placeholder="YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ" />
+          </div>
+          <div class="field">
+            <label for="upload-author">Default author (optional)</label>
+            <input id="upload-author" type="text" placeholder="Optional reporter/author" />
+          </div>
+        </div>
+      </div>
 
-    document.getElementById("ask-btn").addEventListener("click", runAsk);
-    document.getElementById("diff-btn").addEventListener("click", runDiff);
-    init().then(runDiff);
-  </script>
+      <div id="ingest-preview-box" class="hidden" style="margin-top:14px;"></div>
+      <div id="ingest-err" class="meta" style="color:var(--bad); margin-top:10px;"></div>
+
+      <div class="row" style="justify-content:flex-end; margin-top:14px;">
+        <button class="secondary" id="ingest-preview-btn">Preview &amp; Estimate</button>
+        <button id="ingest-confirm-btn" disabled>Confirm &amp; Ingest</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js" defer></script>
 </body>
 </html>
-
