@@ -541,6 +541,36 @@ class WorkspaceManager:
     def open_workspace_ids(self) -> list[str]:
         return list(self._handles.keys())
 
+    def enqueue_pending_job(self, workspace_id: str, job_id: str, created_at: str) -> None:
+        with self._reg_lock:
+            self._reg_conn.execute(
+                "INSERT OR IGNORE INTO pending_jobs(workspace_id, job_id, created_at) VALUES (?,?,?)",
+                (workspace_id, job_id, created_at),
+            )
+            self._reg_conn.commit()
+
+    def list_pending_jobs(self) -> list[tuple[str, str]]:
+        with self._reg_lock:
+            rows = self._reg_conn.execute(
+                "SELECT workspace_id, job_id FROM pending_jobs ORDER BY created_at ASC"
+            ).fetchall()
+        return [(str(r[0]), str(r[1])) for r in rows]
+
+    def peek_next_pending_job(self) -> tuple[str, str] | None:
+        with self._reg_lock:
+            row = self._reg_conn.execute(
+                "SELECT workspace_id, job_id FROM pending_jobs ORDER BY created_at ASC LIMIT 1"
+            ).fetchone()
+        return (str(row[0]), str(row[1])) if row else None
+
+    def remove_pending_job(self, workspace_id: str, job_id: str) -> None:
+        with self._reg_lock:
+            self._reg_conn.execute(
+                "DELETE FROM pending_jobs WHERE workspace_id = ? AND job_id = ?",
+                (workspace_id, job_id),
+            )
+            self._reg_conn.commit()
+
     async def _get_locked(self, workspace_id: str) -> WorkspaceHandle:
         meta = self.get_metadata(workspace_id)
         if workspace_id in self._handles:

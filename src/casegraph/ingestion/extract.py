@@ -505,6 +505,7 @@ async def ingest_batch(
 
     sem = asyncio.Semaphore(concurrency)
     budget_lock = asyncio.Lock()
+    local_graph_lock = graph_lock or asyncio.Lock()
     llm_calls_used = 0
     committed = 0
     failed = 0
@@ -637,10 +638,7 @@ async def ingest_batch(
                 store.commit()
                 return n_claims
 
-            if graph_lock is not None:
-                async with graph_lock:
-                    written = await _commit_l2()
-            else:
+            async with local_graph_lock:
                 written = await _commit_l2()
 
             claims_written += written
@@ -678,16 +676,7 @@ async def ingest_batch(
                 abort_exc = exc
 
     if pending:
-        # Execute in parallel up to concurrency; if graph_lock is None, serialize graph writes with a local lock.
-        local_lock = graph_lock or asyncio.Lock()
-
-        async def _run_wrapped(row: tuple[str, dict[str, Any], str, str, str, str]) -> None:
-            item_ref, art, url, _doc_id, ver_id, norm_body = row
-            nonlocal graph_lock
-            graph_lock = local_lock
-            await _process_one(item_ref, art, url, ver_id, norm_body)
-
-        await asyncio.gather(*(_run_wrapped(r) for r in pending))
+        await asyncio.gather(*(_process_one(r[0], r[1], r[2], r[4], r[5]) for r in pending))
 
     if committed > 0:
         _recompute_incident_clusters(store)
