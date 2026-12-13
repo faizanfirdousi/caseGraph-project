@@ -1,0 +1,108 @@
+{
+  "fictional": true,
+  "label": "FICTIONAL INCIDENT FIXTURE — SYNTHETIC TEST/DEMO DATA ONLY (NOT A REAL EVENT)",
+  "incident_id": "fictional-port-meridian-crane-2026",
+  "title": "[FICTIONAL] Port Meridian Gantry Crane #4 Collapse",
+  "batches": [
+    {
+      "batch_id": "batch-1",
+      "known_at": "2026-11-04T12:00:00Z",
+      "pub_range": "2026-11-04T08:00Z..11:30Z",
+      "description": "Initial port authority press note and wire-syndicated reports (wire-copy cluster of 3 articles) plus harbour police briefing."
+    },
+    {
+      "batch_id": "batch-2",
+      "known_at": "2026-11-05T14:00:00Z",
+      "pub_range": "2026-11-05T07:00Z..13:00Z",
+      "description": "Union tally, eyewitness operator interview, and independent maritime audit introducing numeric, time, and attribution differences."
+    },
+    {
+      "batch_id": "batch-3",
+      "known_at": "2026-11-06T16:00:00Z",
+      "pub_range": "2026-11-06T09:00Z..15:00Z",
+      "description": "Port authority explicit correction on container count and joint engineering follow-up."
+    }
+  ],
+  "articles": [
+    {
+      "batch_id": "batch-1",
+      "canonical_url": "https://fictional.example.invalid/meridian-port/authority-bulletin-01",
+      "publisher": "Meridian Port Authority",
+      "title": "[FICTIONAL] Port Authority Bulletin: Berth 7 Gantry Incident",
+      "published_at": "2026-11-04T08:30:00Z",
+      "body": "FICTIONAL INCIDENT REPORT. At 2026-11-04T06:15:00Z, Gantry Crane 4 collapsed at Berth 7 of Port Meridian during overnight unloading. The Meridian Port Authority reported that 14 shipping containers were damaged and estimated initial structural damages at $4.2 million. Harbour Police stated that preliminary inspection pointed to a mechanical winch brake failure and confirmed that no hazardous cargo was aboard the berth."
+    },
+    {
+      "batch_id": "batch-1",
+      "canonical_url": "https://fictional.example.invalid/wire/meridian-crane-origin",
+      "publisher": "Meridian Wire",
+      "title": "[FICTIONAL] Gantry Crane Collapses at Port Meridian Berth 7",
+      "published_at": "2026-11-04T09:00:00Z",
+      "body": "FICTIONAL INCIDENT REPORT. Meridian Wire reports that Gantry Crane 4 collapsed at Berth 7 in Port Meridian on the morning of November 4, 2026, damaging cargo stacks near Quay East. Port Meridian operates twelve deep-water berths and handles regional container traffic. Emergency crews secured Berth 7 by 08:00 UTC while tugboats cleared the adjacent channel."
+    },
+    {
+      "batch_id": "batch-1",
+      "canonical_url": "https://fictional.example.invalid/coastal-daily/meridian-crane-copy",
+      "publisher": "Coastal Daily",
+      "title": "[FICTIONAL] Gantry Crane Collapses at Port Meridian Berth 7 (Syndicated)",
+      "published_at": "2026-11-04T10:15:00Z",
+      "body": "FICTIONAL INCIDENT REPORT. Meridian Wire reports that Gantry Crane 4 collapsed at Berth 7 in Port Meridian on the morning of November 4, 2026, damaging cargo stacks near Quay East. Port Meridian operates twelve deep-water berths and handles regional container traffic. Emergency crews secured Berth 7 by 08:00 UTC while tugboats cleared the adjacent channel."
+    },
+    {
+      "batch_id": "batch-1",
+      "canonical_url": "https://fictional.example.invalid/regional-herald/meridian-crane-copy",
+      "publisher": "Regional Herald",
+      "title": "[FICTIONAL] Port Meridian Crane Accident Secures Berth 7 (Syndicated)",
+      "published_at": "2026-11-04T11:10:00Z",
+      "body": "FICTIONAL INCIDENT REPORT. Meridian Wire reports that Gantry Crane 4 collapsed at Berth 7 in Port Meridian on the morning of November 4, 2026, damaging cargo stacks near Quay East. Port Meridian operates twelve deep-water berths and handles regional container traffic. Emergency crews secured Berth 7 by 08:00 UTC while tugboats cleared the adjacent channel."
+    },
+    {
+      "batch_id": "batch-2",
+      "canonical_url": "https://fictional.example.invalid/maritime-gazette/union-tally-02",
+      "publisher": "Maritime Gazette",
+      "title": "[FICTIONAL] Dockworkers Union Releases Higher Tally After Berth 7 Collapse",
+      "published_at": "2026-11-05T08:45:00Z",
+      "body": "FICTIONAL INCIDENT REPORT. Following a shift-log review, the Harbor Logistics Union reported that 23 shipping containers were damaged in the Gantry Crane 4 collapse at Port Meridian. Union safety stewards also logged the collapse timestamp at 2026-11-04T07:40:00Z based on automated gate power-trip sensors, and placed early repair estimates at $7.8 million."
+    },
+    {
+      "batch_id": "batch-2",
+      "canonical_url": "https://fictional.example.invalid/harbor-chronicle/operator-witness-03",
+      "publisher": "Harbor Chronicle",
+      "title": "[FICTIONAL] Eyewitness Operator Cites Crosswinds and Leaking Drums at Berth 7",
+      "published_at": "2026-11-05T10:20:00Z",
+      "body": "FICTIONAL INCIDENT REPORT. An eyewitness crane operator on adjacent Berth 6 told the Harbor Chronicle that sudden 55-knot crosswind gusts struck Gantry Crane 4 before the boom gave way. The eyewitness also stated that two dockside drums were leaking solvent near the collapsed trolley, contradicting Harbour Police assurances that no hazardous cargo was present."
+    },
+    {
+      "batch_id": "batch-2",
+      "canonical_url": "https://fictional.example.invalid/trade-ledger/insurer-corroboration-04",
+      "publisher": "Trade Ledger",
+      "title": "[FICTIONAL] Port Insurer Confirms Berth 7 Closure and Twelve-Berth Capacity",
+      "published_at": "2026-11-05T12:00:00Z",
+      "body": "FICTIONAL INCIDENT REPORT. Bluewater Maritime Insurance confirmed that Port Meridian operates twelve deep-water berths and noted that Berth 7 remains closed while investigators examine Gantry Crane 4. Bluewater Maritime Insurance appointed Capstone Marine Surveyors to oversee the Berth 7 hull and cargo claim."
+    },
+    {
+      "batch_id": "batch-3",
+      "canonical_url": "https://fictional.example.invalid/meridian-port/correction-bulletin-05",
+      "publisher": "Meridian Port Authority",
+      "title": "[FICTIONAL] Correction: Updated Container Count for Berth 7 Incident",
+      "published_at": "2026-11-06T09:30:00Z",
+      "body": "FICTIONAL INCIDENT REPORT. Correction: An earlier Meridian Port Authority bulletin stated that 14 shipping containers were damaged at Berth 7; a verified manifest reconciliation today shows 19 shipping containers were damaged. Structural damages remain under review by Capstone Marine Surveyors."
+    },
+    {
+      "batch_id": "batch-3",
+      "canonical_url": "https://fictional.example.invalid/capstone/engineering-note-06",
+      "publisher": "Capstone Marine Surveyors",
+      "title": "[FICTIONAL] Preliminary Joint Note on Gantry Crane 4 Tie-Down Bolts",
+      "published_at": "2026-11-06T13:15:00Z",
+      "body": "FICTIONAL INCIDENT REPORT. Capstone Marine Surveyors reported yesterday's inspection of Gantry Crane 4 found sheared tie-down bolts on the seaside rail bogie. Capstone Marine Surveyors partnered with Northstar Rail Engineering to test alloy samples from the failed winch assembly."
+    },
+    {
+      "batch_id": "batch-3",
+      "canonical_url": "https://fictional.example.invalid/northstar/alloy-dispatch-07",
+      "publisher": "Northstar Rail Engineering",
+      "title": "[FICTIONAL] Northstar Lab Receives Berth 7 Winch Samples",
+      "published_at": "2026-11-06T15:00:00Z",
+      "body": "FICTIONAL INCIDENT REPORT. Northstar Rail Engineering confirmed receipt of winch brake and bogie bolt samples from Gantry Crane 4 at Port Meridian. Metallurgical test results are expected in fourteen days."
+    }
+  ]
+}

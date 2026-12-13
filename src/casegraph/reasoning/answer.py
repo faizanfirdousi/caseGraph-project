@@ -88,15 +88,17 @@ class Answerer:
         model: str = "gpt-4o-mini",
         prompt_version: str = PROMPT_VERSION,
         mode: str = "llm",
+        completion_fn: Any = None,
     ) -> None:
         if mode not in VALID_ANSWER_MODES:
             raise ValueError(f"answer_mode must be one of {sorted(VALID_ANSWER_MODES)}; got {mode!r}")
-        if mode == "llm":
+        if mode == "llm" and completion_fn is None:
             require_openai_api_key(f"Answerer (mode=llm, model={model})")
         self.cache = cache
         self.model = model
         self.prompt_version = prompt_version
         self.mode = mode
+        self._completion_fn = completion_fn
 
     def answer(
         self,
@@ -151,19 +153,27 @@ class Answerer:
 
         import litellm
 
-        require_openai_api_key(f"Answerer (mode=llm, model={self.model})")
-        messages = [
-            {"role": "system", "content": PROMPT},
-            {"role": "user", "content": f"{packed.context_text}\n\nQuestion: {question}"},
-        ]
-        response = litellm.completion(
-            model=self.model,
-            messages=messages,
-            temperature=0,
-            response_format={"type": "json_object"},
-        )
-        content = response.choices[0].message.content
-        cost = float(getattr(response, "_hidden_params", {}).get("response_cost", 0.0) or 0.0)
+        if self._completion_fn is not None:
+            messages = [
+                {"role": "system", "content": PROMPT},
+                {"role": "user", "content": f"{packed.context_text}\n\nQuestion: {question}"},
+            ]
+            content = self._completion_fn(messages)
+            cost = 0.0
+        else:
+            require_openai_api_key(f"Answerer (mode=llm, model={self.model})")
+            messages = [
+                {"role": "system", "content": PROMPT},
+                {"role": "user", "content": f"{packed.context_text}\n\nQuestion: {question}"},
+            ]
+            response = litellm.completion(
+                model=self.model,
+                messages=messages,
+                temperature=0,
+                response_format={"type": "json_object"},
+            )
+            content = response.choices[0].message.content
+            cost = float(getattr(response, "_hidden_params", {}).get("response_cost", 0.0) or 0.0)
         try:
             data = json.loads(content)
         except (TypeError, ValueError):
