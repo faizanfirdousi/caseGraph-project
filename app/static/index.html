@@ -92,6 +92,17 @@
     .badge.ok { background: rgba(46, 204, 113, 0.2); color: var(--ok); }
     .badge.dup { background: rgba(147, 161, 181, 0.2); color: var(--muted); }
     .badge.err { background: rgba(231, 76, 60, 0.2); color: var(--bad); }
+    .reader-grid { display: grid; grid-template-columns: 1.55fr 1fr; gap: 14px; align-items: start; }
+    @media (max-width: 860px) { .reader-grid { grid-template-columns: 1fr; } }
+    .reader-body { background: #10161f; border: 1px solid var(--border); border-radius: 6px; padding: 14px; white-space: pre-wrap; max-height: 560px; overflow-y: auto; font-size: 0.94rem; line-height: 1.65; }
+    .reader-margin { max-height: 560px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
+    .doc-mark { background: rgba(243, 156, 18, 0.28); color: var(--text); border-radius: 3px; cursor: pointer; padding: 1px 0; }
+    .doc-mark.overlap { background: rgba(79, 163, 255, 0.32); text-decoration: underline dotted var(--accent); }
+    .doc-mark.active { outline: 2px solid var(--accent); background: rgba(79, 163, 255, 0.45); }
+    .claim-card { background: #111822; border: 1px solid var(--border); border-radius: 6px; padding: 10px; cursor: pointer; font-size: 0.86rem; }
+    .claim-card.active { border-color: var(--accent); background: #152233; }
+    tr.doc-row { cursor: pointer; }
+    tr.doc-row:hover { background: #1c2635; }
   </style>
 </head>
 <body>
@@ -166,6 +177,7 @@
         </div>
         <div id="docs-table-wrap" class="table-wrap"></div>
       </div>
+      <div id="doc-reader-panel" class="card hidden"></div>
     </section>
 
     <section id="tab-snapshots" class="hidden">
@@ -417,6 +429,8 @@
       });
 
       document.getElementById("ask-result").replaceChildren();
+      document.getElementById("doc-reader-panel").classList.add("hidden");
+      document.getElementById("doc-reader-panel").replaceChildren();
       renderDocuments(docs);
       await runDiff();
       await loadDiscrepancies();
@@ -442,7 +456,10 @@
         docs.map(d => {
           const roleClass = d.dedup_role === "origin" ? "ok" : d.dedup_role === "derived" ? "dup" : "";
           const stClass = d.status === "committed" ? "supported" : d.status === "failed" ? "insufficient" : "partially_supported";
-          return el("tr", null, [
+          return el("tr", {
+            className: "doc-row",
+            onClick: () => openDocumentReader(d.version_id),
+          }, [
             el("td", null, [
               el("div", null, el("strong", null, d.title || "")),
               el("div", { className: "meta" }, d.canonical_url || String(d.version_id || "").slice(0, 12)),
@@ -483,6 +500,180 @@
       renderDocuments(data.documents || []);
     }
 
+    function buildHighlightedNodes(body, claims, activeKey, extraSpan, onSelectClaim) {
+      const text = String(body || "");
+      const spans = (claims || [])
+        .filter(c => Number.isInteger(c.char_start) && Number.isInteger(c.char_end) && c.char_start >= 0 && c.char_end <= text.length && c.char_start < c.char_end)
+        .map(c => ({ claim_key: c.claim_key, char_start: c.char_start, char_end: c.char_end }));
+      if (extraSpan && Number.isInteger(extraSpan.char_start) && Number.isInteger(extraSpan.char_end)
+          && extraSpan.char_start >= 0 && extraSpan.char_end <= text.length && extraSpan.char_start < extraSpan.char_end) {
+        const dup = spans.some(s => s.char_start === extraSpan.char_start && s.char_end === extraSpan.char_end);
+        if (!dup) {
+          spans.push({ claim_key: extraSpan.claim_key || "__jump__", char_start: extraSpan.char_start, char_end: extraSpan.char_end });
+        }
+      }
+      if (!spans.length) {
+        return [document.createTextNode(text)];
+      }
+      const pts = new Set([0, text.length]);
+      spans.forEach(s => { pts.add(s.char_start); pts.add(s.char_end); });
+      const boundaries = Array.from(pts).sort((a, b) => a - b);
+
+      const out = [];
+      for (let i = 0; i < boundaries.length - 1; i++) {
+        const a = boundaries[i];
+        const b = boundaries[i + 1];
+        if (a >= b) continue;
+        const piece = text.slice(a, b);
+        const covering = spans.filter(s => s.char_start <= a && s.char_end >= b);
+        if (!covering.length) {
+          out.push(document.createTextNode(piece));
+          continue;
+        }
+        const keys = covering.map(c => c.claim_key);
+        const cls = ["doc-mark"];
+        if (covering.length > 1) cls.push("overlap");
+        if (activeKey && keys.includes(activeKey)) cls.push("active");
+        const mark = el("mark", {
+          className: cls.join(" "),
+          "data-claim-keys": keys.join(","),
+          onClick: () => { if (onSelectClaim) onSelectClaim(keys[0]); },
+        }, piece);
+        out.push(mark);
+      }
+      return out;
+    }
+
+    async function openDocumentReader(versionId, jumpOpts) {
+      if (!currentWsId || !versionId) return;
+      const panel = document.getElementById("doc-reader-panel");
+      panel.classList.remove("hidden");
+      panel.replaceChildren(el("div", { className: "meta" }, "Loading document reader..."));
+
+      const res = await fetch(wsPath(`/documents/${encodeURIComponent(versionId)}`));
+      const data = await res.json();
+      if (!res.ok) {
+        panel.replaceChildren(el("div", { style: { color: "var(--bad)" } }, data.detail || "Failed loading document."));
+        return;
+      }
+
+      const doc = data.document || {};
+      const claims = data.claims || [];
+      const versions = data.versions || [];
+
+      let targetKey = jumpOpts?.claimKey || null;
+      const jumpStart = jumpOpts?.charStart;
+      const jumpEnd = jumpOpts?.charEnd;
+      if (!targetKey && Number.isInteger(jumpStart) && Number.isInteger(jumpEnd)) {
+        const exact = claims.find(c => c.char_start === jumpStart && c.char_end === jumpEnd);
+        const overlap = claims.find(c => Number.isInteger(c.char_start) && Number.isInteger(c.char_end) && c.char_start <= jumpStart && c.char_end >= jumpEnd);
+        targetKey = (exact || overlap)?.claim_key || "__jump__";
+      }
+      const extraSpan = Number.isInteger(jumpStart) && Number.isInteger(jumpEnd)
+        ? { claim_key: "__jump__", char_start: jumpStart, char_end: jumpEnd }
+        : null;
+
+      let selectedKey = targetKey;
+      const bodyContainer = el("div", { className: "reader-body" });
+      const marginContainer = el("div", { className: "reader-margin" });
+
+      const dedupText = doc.dedup_role === "derived"
+        ? `derived copy of ${doc.origin_title || doc.origin_publisher || String(doc.origin_version_id || "").slice(0, 10)}`
+        : (doc.dedup_role || "unclustered");
+      const dedupCls = doc.dedup_role === "origin" ? "ok" : doc.dedup_role === "derived" ? "dup" : "";
+
+      const verSelect = el("select", {
+        "aria-label": "Document version switcher",
+        onChange: e => openDocumentReader(e.target.value),
+      }, versions.map((v, idx) =>
+        new Option(
+          `v${idx + 1} · ${v.published_at || v.version_id.slice(0, 8)}${v.known_at ? " · batch " + v.known_at : ""}`,
+          v.version_id
+        )
+      ));
+      verSelect.value = doc.version_id;
+
+      function syncHighlightSelection(scrollTarget) {
+        bodyContainer.querySelectorAll("mark.doc-mark").forEach(m => {
+          const keys = (m.getAttribute("data-claim-keys") || "").split(",");
+          m.classList.toggle("active", Boolean(selectedKey && keys.includes(selectedKey)));
+        });
+        marginContainer.querySelectorAll(".claim-card").forEach(card => {
+          const isMatch = card.getAttribute("data-claim-key") === selectedKey;
+          card.classList.toggle("active", isMatch);
+          if (isMatch && scrollTarget === "margin") {
+            card.scrollIntoView({ block: "nearest", behavior: "smooth" });
+          }
+        });
+        if (scrollTarget === "body" && selectedKey) {
+          const firstMark = Array.from(bodyContainer.querySelectorAll("mark.doc-mark")).find(m =>
+            (m.getAttribute("data-claim-keys") || "").split(",").includes(selectedKey)
+          );
+          if (firstMark) firstMark.scrollIntoView({ block: "center", behavior: "smooth" });
+        }
+      }
+
+      const nodes = buildHighlightedNodes(doc.body || "", claims, selectedKey, extraSpan, ck => {
+        selectedKey = ck;
+        syncHighlightSelection("margin");
+      });
+      bodyContainer.replaceChildren(...nodes);
+
+      if (!claims.length) {
+        marginContainer.replaceChildren(el("div", { className: "meta" }, "No active claims extracted for this version."));
+      } else {
+        const cards = claims.map(c =>
+          el("div", {
+            className: `claim-card${selectedKey === c.claim_key ? " active" : ""}`,
+            "data-claim-key": c.claim_key,
+            onClick: () => {
+              selectedKey = c.claim_key;
+              syncHighlightSelection("body");
+            },
+          }, [
+            el("div", { className: "row", style: { justifyContent: "space-between", marginBottom: "4px" } }, [
+              el("strong", null, `${c.subject_id || ""} · ${c.predicate || ""}`),
+              el("span", { className: "badge" }, c.review_status || "unreviewed"),
+            ]),
+            el("div", null, el("strong", null, c.value_raw || "")),
+            el("div", { className: "meta" }, `Attribution: ${c.attributed_to || doc.publisher || "unknown"}`),
+            el("div", { className: "meta" }, `Time: ${c.event_time || "—"} (${c.time_precision || "unknown"})${c.page ? " · p." + c.page : ""}`),
+            c.quote ? el("div", { className: "meta", style: { marginTop: "4px", fontStyle: "italic" } }, `"${c.quote}"`) : null,
+          ])
+        );
+        marginContainer.replaceChildren(...cards);
+      }
+
+      panel.replaceChildren(
+        el("div", { className: "row", style: { justifyContent: "space-between", marginBottom: "8px" } }, [
+          el("div", null, [
+            el("h2", { style: { margin: "0 0 4px" } }, doc.title || "Untitled Document"),
+            el("div", { className: "meta" }, `${doc.publisher || ""}${doc.author ? " · " + doc.author : ""} · published ${doc.published_at || "—"} · batch ${doc.known_at || "uncommitted"}`),
+          ]),
+          el("div", { className: "row" }, [
+            el("span", { className: `badge ${dedupCls}`.trim() }, dedupText),
+            versions.length > 1 ? verSelect : null,
+            el("button", { className: "secondary", onClick: () => panel.classList.add("hidden") }, "Close reader"),
+          ]),
+        ]),
+        el("div", { className: "reader-grid" }, [
+          bodyContainer,
+          el("div", null, [
+            el("div", { style: { marginBottom: "8px" } }, el("strong", null, `Extracted Claims (${claims.length})`)),
+            marginContainer,
+          ]),
+        ])
+      );
+
+      if (selectedKey) syncHighlightSelection("body");
+    }
+
+    async function openDocumentAtSpan(versionId, charStart, charEnd, claimKey) {
+      if (!versionId) return;
+      switchTab("documents");
+      await openDocumentReader(versionId, { charStart, charEnd, claimKey });
+    }
+
     async function runAsk() {
       if (!currentWsId) return;
       const question = document.getElementById("q-input").value.trim();
@@ -504,9 +695,18 @@
       const sig = data.confidence_signals || {};
       const claimsNodes = (data.claims || []).map(c =>
         el("div", { className: "quote-box" }, [
-          el("div", { className: "meta" }, [
-            `${String(c.document_id || "").slice(0, 12)} · ${c.published_at || "?"} · `,
-            el("strong", { style: { color: "var(--ok)" } }, "VERIFIED QUOTE"),
+          el("div", { className: "row", style: { justifyContent: "space-between" } }, [
+            el("div", { className: "meta" }, [
+              `${String(c.document_id || "").slice(0, 12)} · ${c.published_at || "?"} · `,
+              el("strong", { style: { color: "var(--ok)" } }, "VERIFIED QUOTE"),
+            ]),
+            c.version_id
+              ? el("button", {
+                  className: "secondary",
+                  style: { padding: "4px 8px", fontSize: "0.8rem" },
+                  onClick: () => openDocumentAtSpan(c.version_id, c.char_start, c.char_end, null),
+                }, "Open in document")
+              : null,
           ]),
           el("div", null, el("strong", null, c.text || "")),
           el("div", null, el("mark", null, c.quote || "")),
@@ -610,12 +810,30 @@
           el("p", { className: "meta" }, d.explanation || ""),
           el("div", { className: "side" }, [
             el("div", { className: "quote-box" }, [
-              el("div", { className: "meta" }, `Attributed to ${d.claim_a?.attributed_to || d.claim_a?.publisher || "unknown"} · ${d.claim_a?.published_at || "?"}`),
+              el("div", { className: "row", style: { justifyContent: "space-between" } }, [
+                el("div", { className: "meta" }, `Attributed to ${d.claim_a?.attributed_to || d.claim_a?.publisher || "unknown"} · ${d.claim_a?.published_at || "?"}`),
+                d.claim_a?.version_id
+                  ? el("button", {
+                      className: "secondary",
+                      style: { padding: "4px 8px", fontSize: "0.78rem" },
+                      onClick: () => openDocumentAtSpan(d.claim_a.version_id, d.claim_a.char_start, d.claim_a.char_end, d.claim_a.claim_key),
+                    }, "Open in document")
+                  : null,
+              ]),
               el("div", null, el("strong", null, d.claim_a?.value_raw || "")),
               el("div", null, `"${d.claim_a?.quote || ""}"`),
             ]),
             el("div", { className: "quote-box" }, [
-              el("div", { className: "meta" }, `Attributed to ${d.claim_b?.attributed_to || d.claim_b?.publisher || "unknown"} · ${d.claim_b?.published_at || "?"}`),
+              el("div", { className: "row", style: { justifyContent: "space-between" } }, [
+                el("div", { className: "meta" }, `Attributed to ${d.claim_b?.attributed_to || d.claim_b?.publisher || "unknown"} · ${d.claim_b?.published_at || "?"}`),
+                d.claim_b?.version_id
+                  ? el("button", {
+                      className: "secondary",
+                      style: { padding: "4px 8px", fontSize: "0.78rem" },
+                      onClick: () => openDocumentAtSpan(d.claim_b.version_id, d.claim_b.char_start, d.claim_b.char_end, d.claim_b.claim_key),
+                    }, "Open in document")
+                  : null,
+              ]),
               el("div", null, el("strong", null, d.claim_b?.value_raw || "")),
               el("div", null, `"${d.claim_b?.quote || ""}"`),
             ]),

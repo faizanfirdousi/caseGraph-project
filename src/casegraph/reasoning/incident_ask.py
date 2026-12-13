@@ -178,22 +178,30 @@ async def ask_incident(
         prior_status=status,
     )
 
-    # Enrich verified claims with character spans in the document body for UI highlighting
-    doc_bodies = {
-        r["document_id"]: r["body"]
-        for r in store.execute(
-            "SELECT dv.document_id, dv.body FROM document_versions dv "
-            "JOIN documents d ON d.document_id = dv.document_id WHERE d.corpus='incident'"
-        ).fetchall()
-    }
+    # Enrich verified claims with version_id and character spans for UI document reader jumping
+    doc_versions: dict[str, tuple[str, str]] = {}
+    for p in packed.passages:
+        if p.document_id not in doc_versions:
+            row = store.execute(
+                "SELECT body FROM document_versions WHERE version_id = ?", (p.version_id,)
+            ).fetchone()
+            if row is not None:
+                doc_versions[p.document_id] = (p.version_id, str(row["body"]))
+    for r in store.execute(
+        "SELECT dv.document_id, dv.version_id, dv.body FROM document_versions dv "
+        "JOIN documents d ON d.document_id = dv.document_id WHERE d.corpus='incident'"
+    ).fetchall():
+        if r["document_id"] not in doc_versions:
+            doc_versions[r["document_id"]] = (str(r["version_id"]), str(r["body"]))
     enriched_claims: list[dict[str, Any]] = []
     for cl in verified.ok_claims:
-        body = doc_bodies.get(cl.document_id, "")
+        ver_id, body = doc_versions.get(cl.document_id, ("", ""))
         span = locate_quote_span(body, cl.quote)
         enriched_claims.append(
             {
                 "text": cl.text,
                 "document_id": cl.document_id,
+                "version_id": ver_id or None,
                 "quote": cl.quote,
                 "published_at": cl.published_at,
                 "char_start": span[0] if span else None,

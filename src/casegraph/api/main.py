@@ -951,34 +951,125 @@ def create_app(
         except Exception as exc:
             raise _map_ws_error(exc) from exc
 
+    def _load_version_claims(store: EvidenceStore, version_id: str, fallback_publisher: str | None) -> list[dict[str, Any]]:
+        rev_map = _claim_review_map(store)
+        passages = store.execute(
+            "SELECT char_start, char_end, page FROM passages WHERE version_id = ? ORDER BY ordinal ASC",
+            (version_id,),
+        ).fetchall()
+        claims: list[dict[str, Any]] = []
+        for c in store.execute(
+            "SELECT claim_key, subject_id, predicate, slot_type, value_raw, value_norm, "
+            "attributed_to, quote, char_start, char_end, event_time, time_precision, extraction_confidence "
+            "FROM claims WHERE version_id = ? AND state = 'active' "
+            "ORDER BY COALESCE(char_start, 0) ASC, claim_key ASC",
+            (version_id,),
+        ).fetchall():
+            item = dict(c)
+            item["attributed_to"] = item.get("attributed_to") or fallback_publisher
+            item["review_status"] = rev_map.get(item["claim_key"], "unreviewed")
+            cs = item.get("char_start")
+            page_num = None
+            if cs is not None:
+                for p in passages:
+                    if p["page"] is not None and int(p["char_start"]) <= int(cs) <= int(p["char_end"]):
+                        page_num = int(p["page"])
+                        break
+            item["page"] = page_num
+            claims.append(item)
+        return claims
+
     async def _do_document(workspace_id: str, version_id: str) -> dict[str, Any]:
         mgr = _mgr()
         try:
             async with mgr.lease(workspace_id) as ws:
                 row = ws.store.execute(
-                    "SELECT dv.version_id, dv.document_id, dv.body, dv.published_at, d.publisher, d.title "
-                    "FROM document_versions dv JOIN documents d ON d.document_id = dv.document_id "
-                    "WHERE dv.version_id = ?",
+                    """
+                    SELECT dv.version_id, dv.document_id, dv.body, dv.published_at, dv.retrieved_at,
+                           dv.supersedes_version, d.canonical_url, d.publisher, d.title, d.author,
+                           dc.role AS dedup_role, dc.cluster_id,
+                           (
+                             SELECT ir.known_at FROM ingestion_runs ir
+                             WHERE ir.version_id = dv.version_id AND ir.status = 'committed'
+                             ORDER BY ir.finished_at DESC, ir.rowid DESC LIMIT 1
+                           ) AS known_at
+                    FROM document_versions dv
+                    JOIN documents d ON d.document_id = dv.document_id
+                    LEFT JOIN dedup_clusters dc ON dc.version_id = dv.version_id
+                    WHERE dv.version_id = ?
+                    """,
                     (version_id,),
                 ).fetchone()
                 if not row:
                     raise HTTPException(status_code=404, detail="document version not found")
-                rev_map = _claim_review_map(ws.store)
-                claims = []
-                for c in ws.store.execute(
-                    "SELECT claim_key, predicate, value_raw, attributed_to, quote, char_start, char_end "
-                    "FROM claims WHERE version_id = ? AND state = 'active'",
-                    (version_id,),
-                ).fetchall():
-                    item = dict(c)
-                    item["attributed_to"] = item.get("attributed_to") or row["publisher"]
-                    item["review_status"] = rev_map.get(item["claim_key"], "unreviewed")
-                    claims.append(item)
+
+                doc_dict = dict(row)
+                doc_dict["dedup_role"] = doc_dict.get("dedup_role") or "unclustered"
+                doc_dict["origin_version_id"] = None
+                doc_dict["origin_title"] = None
+                doc_dict["origin_publisher"] = None
+                if doc_dict["dedup_role"] == "derived" and doc_dict.get("cluster_id"):
+                    orig = ws.store.execute(
+                        """
+                        SELECT dv.version_id, d.title, d.publisher
+                        FROM dedup_clusters dc
+                        JOIN document_versions dv ON dv.version_id = dc.version_id
+                        JOIN documents d ON d.document_id = dv.document_id
+                        WHERE dc.cluster_id = ? AND dc.role = 'origin'
+                        LIMIT 1
+                        """,
+                        (doc_dict["cluster_id"],),
+                    ).fetchone()
+                    if orig:
+                        doc_dict["origin_version_id"] = orig["version_id"]
+                        doc_dict["origin_title"] = orig["title"]
+                        doc_dict["origin_publisher"] = orig["publisher"]
+
+                versions = [
+                    dict(v)
+                    for v in ws.store.execute(
+                        """
+                        SELECT dv.version_id, dv.published_at, dv.retrieved_at, dv.supersedes_version,
+                               (
+                                 SELECT ir.known_at FROM ingestion_runs ir
+                                 WHERE ir.version_id = dv.version_id AND ir.status = 'committed'
+                                 ORDER BY ir.finished_at DESC, ir.rowid DESC LIMIT 1
+                               ) AS known_at
+                        FROM document_versions dv
+                        WHERE dv.document_id = ?
+                        ORDER BY dv.rowid ASC
+                        """,
+                        (doc_dict["document_id"],),
+                    ).fetchall()
+                ]
+                claims = _load_version_claims(ws.store, version_id, doc_dict.get("publisher"))
                 return {
                     "workspace_id": ws.workspace_id,
                     "fictional": ws.fictional,
-                    "document": dict(row),
+                    "document": doc_dict,
+                    "versions": versions,
                     "claims": claims,
+                }
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise _map_ws_error(exc) from exc
+
+    async def _do_document_claims(workspace_id: str, version_id: str) -> dict[str, Any]:
+        mgr = _mgr()
+        try:
+            async with mgr.lease(workspace_id) as ws:
+                row = ws.store.execute(
+                    "SELECT d.publisher FROM document_versions dv "
+                    "JOIN documents d ON d.document_id = dv.document_id WHERE dv.version_id = ?",
+                    (version_id,),
+                ).fetchone()
+                if not row:
+                    raise HTTPException(status_code=404, detail="document version not found")
+                return {
+                    "workspace_id": ws.workspace_id,
+                    "version_id": version_id,
+                    "claims": _load_version_claims(ws.store, version_id, row["publisher"]),
                 }
         except HTTPException:
             raise
@@ -1143,6 +1234,10 @@ def create_app(
     @app.get("/workspaces/{workspace_id}/documents/{version_id}")
     async def ws_document_detail(workspace_id: str, version_id: str) -> dict[str, Any]:
         return await _do_document(workspace_id, version_id)
+
+    @app.get("/workspaces/{workspace_id}/documents/{version_id}/claims")
+    async def ws_document_claims(workspace_id: str, version_id: str) -> dict[str, Any]:
+        return await _do_document_claims(workspace_id, version_id)
 
     # --- Legacy Unprefixed Aliases (default workspace) ---
 
