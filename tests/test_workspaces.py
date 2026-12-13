@@ -31,13 +31,15 @@ def test_migrations_record_schema_version(tmp_path: Path) -> None:
     db = tmp_path / "ev.sqlite"
     store = EvidenceStore(db)
     versions = store.execute("SELECT version, name FROM schema_version ORDER BY version").fetchall()
-    assert [(r["version"], r["name"]) for r in versions] == [(1, "0001_initial.sql")]
+    applied = [(r["version"], r["name"]) for r in versions]
+    assert (1, "0001_initial.sql") in applied
+    assert (2, "0002_jobs.sql") in applied
     store.close()
 
     # Re-opening is idempotent.
     store2 = EvidenceStore(db)
     versions2 = store2.execute("SELECT version FROM schema_version").fetchall()
-    assert len(versions2) == 1
+    assert len(versions2) == len(versions)
     store2.close()
 
 

@@ -7,9 +7,13 @@ with `published_at` supplied in the prompt for relative-date resolution.
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
+import os
 import re
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -37,7 +41,7 @@ from casegraph.storage.sqlite import (
     version_id_for,
 )
 
-EXTRACT_PROMPT_VERSION = "extract-v2"
+EXTRACT_PROMPT_VERSION = "extract-v3"
 
 EXTRACT_SYSTEM_PROMPT = f"""You extract structured evidence claims and entity relations from a news article.
 You MUST return a single JSON object matching this exact schema:
@@ -59,11 +63,11 @@ You MUST return a single JSON object matching this exact schema:
   "claims": [
     {{
       "subject_type": "Person|Organization|Location|Event|Product",
-      "subject_name": "canonical subject entity name (keep consistent across articles, e.g. Gantry Crane 4, Port Meridian)",
-      "predicate": "concise_snake_case_attribute (e.g. damaged_containers_count, estimated_loss, collapse_time, reported_cause, hazardous_cargo_status, berth_capacity)",
+      "subject_name": "canonical subject entity name (keep consistent across articles, e.g. North Bridge, Acme Transit)",
+      "predicate": "concise_snake_case_attribute (e.g. affected_count, estimated_cost, event_time, reported_cause, safety_status, facility_capacity)",
       "slot_type": "numeric|temporal|attribution|entity",
       "value_raw": "raw value phrase from text",
-      "value_norm": "normalized value (e.g. 14:containers, usd:4200000, 2026-11-04T06:15:00Z, 12:berths)",
+      "value_norm": "normalized value (e.g. 12:units, usd:4200000, 2026-11-04T06:15:00Z, 55:percent)",
       "attributed_to": "attributed speaker or organization, or null",
       "quote": "exact verbatim substring from the article body",
       "event_time": "ISO-8601 string or null",
@@ -81,13 +85,21 @@ Allowed time_precision values: {sorted(VALID_TIME_PRECISIONS)}
 Rules:
 1. Every "quote" MUST be copied verbatim from the article body (never paraphrase).
 2. Always include "subject_name", "predicate", and "quote" on every relation and claim.
-3. If an "Incident" context line is given, use that exact Event name (subject_type="Event") for claims about the overall incident (counts, damages, collapse/event time, cause, hazardous cargo) so claims across articles resolve to the same subject.
+3. If an "Incident" context line is given, use that exact Event name (subject_type="Event") for claims about the overall incident (counts, damages, event time, cause, status) so claims across articles resolve to the same subject.
 4. Resolve relative dates ("yesterday", "today", "last week") against the provided published_at timestamp and set time_precision accordingly.
 5. Extract every numeric figure, timestamp, and attributed statement (especially conflicting or corrected figures) into "claims".
 6. Never invent facts not stated in the article body."""
 
-_NUM_RE = re.compile(r"([-+]?\d+(?:\.\d+)?)\s*(million|billion|thousand|percent|%|containers|km|m|kg|knots)?", re.IGNORECASE)
+_NUM_RE = re.compile(r"([-+]?\d+(?:\.\d+)?)\s*([a-z%]+)?", re.IGNORECASE)
 _WS_RE = re.compile(r"\s+")
+
+
+class BudgetExceededError(RuntimeError):
+    """Raised when a job or call exceeds its max_llm_calls or spend_cap_usd."""
+
+
+class JobCancelledError(RuntimeError):
+    """Raised when a job is cancelled mid-execution."""
 
 
 class JSONLLMClient(Protocol):
@@ -143,11 +155,32 @@ def normalize_slot_value(slot_type: str, value_raw: str) -> str:
             if "$" in text or "usd" in lowered:
                 return f"usd:{scaled:g}"
             if unit and unit not in {"thousand", "million", "billion"}:
+                # Preserve generic trailing unit (skip filler words like "shipping" if followed by nothing else)
+                if unit in {"percent", "%"}:
+                    return f"{scaled:g}:percent"
                 return f"{scaled:g}:{unit}"
             return f"{scaled:g}"
     if slot_type == "temporal":
         return text
     return text.lower()
+
+
+def resolve_canonical_url(article: dict[str, Any]) -> str:
+    """Return canonical_url or a deterministic synthetic URN for pasted/uploaded articles."""
+    raw = str(article.get("canonical_url") or "").strip()
+    if raw:
+        return raw
+    norm_body = normalize_body(str(article.get("body") or ""))
+    material = "|".join(
+        [
+            str(article.get("title") or "").strip(),
+            str(article.get("publisher") or "").strip(),
+            str(article.get("published_at") or "").strip(),
+            content_hash(norm_body),
+        ]
+    )
+    digest = hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
+    return f"urn:casegraph:article:{digest}"
 
 
 def _norm_subject(name: str) -> str:
@@ -343,72 +376,7 @@ def extract_document(
     )
 
 
-async def ingest_incident_manifest(
-    *,
-    store: EvidenceStore,
-    gateway: GraphGateway,
-    manifest_path: str | Path,
-    llm: JSONLLMClient | None = None,
-    seed_extractions: dict[str, dict[str, Any]] | None = None,
-    batches: list[str] | None = None,
-    chunk_size: int = 512,
-    overlap: int = 64,
-    namespace: str = "casegraph",
-    prompt_version: str = EXTRACT_PROMPT_VERSION,
-) -> dict[str, Any]:
-    """Idempotently ingest staged batches from an incident manifest into L1 + L2."""
-    manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
-    batch_meta = {b["batch_id"]: b for b in manifest["batches"]}
-    selected_batches = set(batches) if batches is not None else set(batch_meta.keys())
-
-    articles = [a for a in manifest["articles"] if a["batch_id"] in selected_batches]
-    now = datetime.now(UTC).isoformat(timespec="seconds")
-
-    # 1. Register L1 documents, versions, passages, and recompute dedup clusters across incident corpus.
-    version_rows: list[tuple[dict[str, Any], str, str, str]] = []
-    for art in articles:
-        doc_id = document_id_from_url(art["canonical_url"])
-        norm_body = normalize_body(art["body"])
-        c_hash = content_hash(norm_body)
-        ver_id = version_id_for(doc_id, c_hash)
-
-        prior = store.execute(
-            "SELECT version_id FROM document_versions WHERE document_id = ? AND version_id != ?",
-            (doc_id, ver_id),
-        ).fetchall()
-        supersedes = prior[-1][0] if prior else None
-
-        store.execute(
-            "INSERT OR IGNORE INTO documents(document_id, canonical_url, publisher, title, corpus) "
-            "VALUES (?,?,?,?,?)",
-            (doc_id, art["canonical_url"], art["publisher"], art["title"], "incident"),
-        )
-        store.execute(
-            "INSERT OR IGNORE INTO document_versions"
-            "(version_id, document_id, content_hash, body, published_at, retrieved_at, supersedes_version) "
-            "VALUES (?,?,?,?,?,?,?)",
-            (ver_id, doc_id, c_hash, norm_body, art.get("published_at"), now, supersedes),
-        )
-        if supersedes:
-            store.execute(
-                "UPDATE claims SET state = 'orphaned' WHERE version_id = ?",
-                (supersedes,),
-            )
-
-        existing_passages = store.execute(
-            "SELECT 1 FROM passages WHERE version_id = ? LIMIT 1", (ver_id,)
-        ).fetchone()
-        if not existing_passages:
-            for chunk in chunk_text(norm_body, chunk_size=chunk_size, overlap=overlap):
-                pid = f"{ver_id[:16]}:{chunk.ordinal}"
-                store.execute(
-                    "INSERT INTO passages(passage_id, version_id, ordinal, char_start, char_end, text) "
-                    "VALUES (?,?,?,?,?,?)",
-                    (pid, ver_id, chunk.ordinal, chunk.char_start, chunk.char_end, chunk.text),
-                )
-        version_rows.append((art, doc_id, ver_id, norm_body))
-
-    # Recompute dedup clusters across all registered incident document versions
+def _recompute_incident_clusters(store: EvidenceStore) -> None:
     all_inc = store.execute(
         "SELECT dv.version_id, dv.content_hash, dv.body, dv.published_at "
         "FROM document_versions dv JOIN documents d ON d.document_id = dv.document_id "
@@ -438,110 +406,349 @@ async def ingest_incident_manifest(
             )
     store.commit()
 
-    # 2. Extract + validate + commit claims & SelfGraph insert.facts idempotently
-    committed = 0
+
+async def ingest_batch(
+    *,
+    store: EvidenceStore,
+    gateway: GraphGateway,
+    articles: list[dict[str, Any]],
+    known_at: str,
+    profile: str = "incident",
+    llm: JSONLLMClient | None = None,
+    seed_extractions: dict[str, dict[str, Any]] | None = None,
+    incident_title: str | None = None,
+    chunk_size: int = 512,
+    overlap: int = 64,
+    namespace: str = "casegraph",
+    prompt_version: str = EXTRACT_PROMPT_VERSION,
+    extract_concurrency: int | None = None,
+    max_llm_calls: int | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+    on_item_done: Callable[[str, str, str | None, str | None, int], None] | None = None,
+    graph_lock: asyncio.Lock | None = None,
+    fail_on_item_error: bool = False,
+) -> dict[str, Any]:
+    """Idempotently ingest a batch of arbitrary articles into L1 + L2 under one ``known_at``.
+
+    - L1 is append-only (never updates/deletes existing document/version/passage rows).
+    - LLM extraction runs concurrently under ``extract_concurrency`` semaphore.
+    - Graph writes and SQLite claim commits run serially under ``graph_lock``.
+    """
+    now = datetime.now(UTC).isoformat(timespec="seconds")
+    concurrency = extract_concurrency or max(
+        1, int(os.environ.get("CASEGRAPH_EXTRACT_CONCURRENCY", "6") or "6")
+    )
+
+    # 1. Register L1 documents, versions, passages (append-only).
+    prepared: list[tuple[str, dict[str, Any], str, str, str, str]] = []
+    for idx, art in enumerate(articles):
+        item_ref = str(art.get("item_ref") or f"item-{idx}")
+        url = resolve_canonical_url(art)
+        doc_id = document_id_from_url(url)
+        norm_body = normalize_body(str(art["body"]))
+        c_hash = content_hash(norm_body)
+        ver_id = version_id_for(doc_id, c_hash)
+
+        prior = store.execute(
+            "SELECT version_id FROM document_versions WHERE document_id = ? AND version_id != ?",
+            (doc_id, ver_id),
+        ).fetchall()
+        supersedes = prior[-1][0] if prior else None
+
+        store.execute(
+            "INSERT OR IGNORE INTO documents(document_id, canonical_url, publisher, title, corpus, author) "
+            "VALUES (?,?,?,?,?,?)",
+            (doc_id, url, art["publisher"], art["title"], "incident", art.get("author")),
+        )
+        store.execute(
+            "INSERT OR IGNORE INTO document_versions"
+            "(version_id, document_id, content_hash, body, published_at, retrieved_at, supersedes_version) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (ver_id, doc_id, c_hash, norm_body, art.get("published_at"), art.get("retrieved_at") or now, supersedes),
+        )
+        if supersedes:
+            store.execute(
+                "UPDATE claims SET state = 'orphaned' WHERE version_id = ?",
+                (supersedes,),
+            )
+
+        existing_passages = store.execute(
+            "SELECT 1 FROM passages WHERE version_id = ? LIMIT 1", (ver_id,)
+        ).fetchone()
+        if not existing_passages:
+            for chunk in chunk_text(norm_body, chunk_size=chunk_size, overlap=overlap):
+                pid = f"{ver_id[:16]}:{chunk.ordinal}"
+                store.execute(
+                    "INSERT INTO passages(passage_id, version_id, ordinal, char_start, char_end, text) "
+                    "VALUES (?,?,?,?,?,?)",
+                    (pid, ver_id, chunk.ordinal, chunk.char_start, chunk.char_end, chunk.text),
+                )
+        prepared.append((item_ref, art, url, doc_id, ver_id, norm_body))
+
+    _recompute_incident_clusters(store)
+
+    # 2. Separate already-committed versions from pending items.
+    pending: list[tuple[str, dict[str, Any], str, str, str, str]] = []
     skipped = 0
-    claims_written = 0
-    for art, _doc_id, ver_id, norm_body in version_rows:
+    for row in prepared:
+        item_ref, _art, _url, _doc_id, ver_id, _norm_body = row
         already = store.execute(
             "SELECT run_id FROM ingestion_runs WHERE version_id = ? AND status = 'committed'",
             (ver_id,),
         ).fetchone()
         if already:
             skipped += 1
-            continue
+            if on_item_done is not None:
+                on_item_done(item_ref, "skipped", None, ver_id, 0)
+        else:
+            pending.append(row)
 
-        b_info = batch_meta[art["batch_id"]]
-        known_at = b_info["known_at"]
-        run_id = f"{art['batch_id']}:{ver_id[:12]}:{uuid.uuid4().hex[:8]}"
+    sem = asyncio.Semaphore(concurrency)
+    budget_lock = asyncio.Lock()
+    llm_calls_used = 0
+    committed = 0
+    failed = 0
+    claims_written = 0
+    item_errors: dict[str, str] = {}
+    abort_exc: Exception | None = None
+
+    async def _process_one(item_ref: str, art: dict[str, Any], url: str, ver_id: str, norm_body: str) -> None:
+        nonlocal llm_calls_used, committed, failed, claims_written, abort_exc
+        if abort_exc is not None:
+            return
+        if cancel_check is not None and cancel_check():
+            abort_exc = JobCancelledError("cancelled")
+            return
+
+        run_id = f"{profile}:{ver_id[:12]}:{uuid.uuid4().hex[:8]}"
         model_name = llm.model if llm is not None else "seed"
         store.execute(
             "INSERT INTO ingestion_runs"
             "(run_id, version_id, profile, status, attempts, model, prompt_version, known_at, started_at) "
             "VALUES (?,?,?,?,?,?,?,?,?)",
-            (run_id, ver_id, f"incident:{art['batch_id']}", "running", 1, model_name, prompt_version, known_at, now),
+            (run_id, ver_id, profile, "running", 1, model_name, prompt_version, known_at, now),
         )
         store.commit()
 
+        item_calls = 0
         try:
-            if seed_extractions and art["canonical_url"] in seed_extractions:
+            if seed_extractions and url in seed_extractions:
                 bundle = parse_and_validate_extraction(
-                    raw=seed_extractions[art["canonical_url"]],
+                    raw=seed_extractions[url],
                     version_id=ver_id,
                     body=norm_body,
                     gateway=gateway,
                     namespace=namespace,
                 )
             elif llm is not None:
-                bundle = extract_document(
-                    llm=llm,
-                    gateway=gateway,
-                    version_id=ver_id,
-                    title=art["title"],
-                    publisher=art["publisher"],
-                    published_at=art.get("published_at"),
-                    body=norm_body,
-                    namespace=namespace,
-                    incident_title=manifest.get("title"),
-                )
+                cache_key_str = f"extract|{prompt_version}|{llm.model}|{ver_id}"
+                cached_row = store.execute(
+                    "SELECT response FROM llm_cache WHERE cache_key = ?", (cache_key_str,)
+                ).fetchone()
+                if cached_row is not None:
+                    raw_json = json.loads(cached_row["response"])
+                    bundle = parse_and_validate_extraction(
+                        raw=raw_json,
+                        version_id=ver_id,
+                        body=norm_body,
+                        gateway=gateway,
+                        namespace=namespace,
+                    )
+                else:
+                    async with sem:
+                        if cancel_check is not None and cancel_check():
+                            raise JobCancelledError("cancelled")
+                        async with budget_lock:
+                            if max_llm_calls is not None and llm_calls_used >= max_llm_calls:
+                                raise BudgetExceededError("budget_exceeded")
+                            llm_calls_used += 1
+                            item_calls += 1
+
+                        prompt = build_extraction_prompt(
+                            title=str(art["title"]),
+                            publisher=str(art["publisher"]),
+                            published_at=art.get("published_at"),
+                            body=norm_body,
+                            incident_title=incident_title,
+                        )
+                        raw_json = await asyncio.to_thread(
+                            llm.complete_json, system=EXTRACT_SYSTEM_PROMPT, user=prompt
+                        )
+                    bundle = parse_and_validate_extraction(
+                        raw=raw_json,
+                        version_id=ver_id,
+                        body=norm_body,
+                        gateway=gateway,
+                        namespace=namespace,
+                    )
+                    store.execute(
+                        "INSERT OR REPLACE INTO llm_cache(cache_key, response, model, created_at) "
+                        "VALUES (?,?,?,?)",
+                        (cache_key_str, json.dumps(raw_json), llm.model, datetime.now(UTC).isoformat(timespec="seconds")),
+                    )
+                    store.commit()
             else:
-                raise RuntimeError(f"No llm client or seed extraction available for {art['canonical_url']}")
+                raise RuntimeError(f"No llm client or seed extraction available for {url}")
 
-            # Write document text + explicit-id facts into SelfGraph
-            await gateway.insert_text(
-                norm_body,
-                source_id=ver_id,
-                metadata={
-                    "publisher": art["publisher"],
-                    "published_at": art.get("published_at"),
-                    "title": art["title"],
-                    "batch_id": art["batch_id"],
-                    "known_at": known_at,
-                },
-                facts=bundle.to_insert_facts_payload(),
-            )
-
-            for cl in bundle.claims:
-                store.execute(
-                    "INSERT OR REPLACE INTO claims("
-                    "claim_key, version_id, run_id, subject_id, predicate, slot_type, "
-                    "value_raw, value_norm, attributed_to, quote, char_start, char_end, "
-                    "event_time, time_precision, extraction_confidence, state"
-                    ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (
-                        cl.claim_key,
-                        cl.version_id,
-                        run_id,
-                        cl.subject_id,
-                        cl.predicate,
-                        cl.slot_type,
-                        cl.value_raw,
-                        cl.value_norm,
-                        cl.attributed_to,
-                        cl.quote,
-                        cl.char_start,
-                        cl.char_end,
-                        cl.event_time,
-                        cl.time_precision,
-                        cl.extraction_confidence,
-                        "active",
-                    ),
+            async def _commit_l2() -> int:
+                await gateway.insert_text(
+                    norm_body,
+                    source_id=ver_id,
+                    metadata={
+                        "publisher": art["publisher"],
+                        "published_at": art.get("published_at"),
+                        "title": art["title"],
+                        "known_at": known_at,
+                    },
+                    facts=bundle.to_insert_facts_payload(),
                 )
-                claims_written += 1
+                n_claims = 0
+                for cl in bundle.claims:
+                    store.execute(
+                        "INSERT OR REPLACE INTO claims("
+                        "claim_key, version_id, run_id, subject_id, predicate, slot_type, "
+                        "value_raw, value_norm, attributed_to, quote, char_start, char_end, "
+                        "event_time, time_precision, extraction_confidence, state"
+                        ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (
+                            cl.claim_key,
+                            cl.version_id,
+                            run_id,
+                            cl.subject_id,
+                            cl.predicate,
+                            cl.slot_type,
+                            cl.value_raw,
+                            cl.value_norm,
+                            cl.attributed_to,
+                            cl.quote,
+                            cl.char_start,
+                            cl.char_end,
+                            cl.event_time,
+                            cl.time_precision,
+                            cl.extraction_confidence,
+                            "active",
+                        ),
+                    )
+                    n_claims += 1
+                store.execute(
+                    "UPDATE ingestion_runs SET status = 'committed', finished_at = ? WHERE run_id = ?",
+                    (datetime.now(UTC).isoformat(timespec="seconds"), run_id),
+                )
+                store.commit()
+                return n_claims
 
-            store.execute(
-                "UPDATE ingestion_runs SET status = 'committed', finished_at = ? WHERE run_id = ?",
-                (datetime.now(UTC).isoformat(timespec="seconds"), run_id),
-            )
-            store.commit()
+            if graph_lock is not None:
+                async with graph_lock:
+                    written = await _commit_l2()
+            else:
+                written = await _commit_l2()
+
+            claims_written += written
             committed += 1
-        except Exception as exc:
+            if on_item_done is not None:
+                on_item_done(item_ref, "committed", None, ver_id, item_calls)
+
+        except (BudgetExceededError, JobCancelledError) as exc:
             store.execute(
                 "UPDATE ingestion_runs SET status = 'failed', error = ?, finished_at = ? WHERE run_id = ?",
-                (f"{type(exc).__name__}: {exc}", datetime.now(UTC).isoformat(timespec="seconds"), run_id),
+                (str(exc), datetime.now(UTC).isoformat(timespec="seconds"), run_id),
             )
             store.commit()
-            raise
+            if on_item_done is not None:
+                on_item_done(
+                    item_ref,
+                    "cancelled" if isinstance(exc, JobCancelledError) else "failed",
+                    str(exc),
+                    ver_id,
+                    item_calls,
+                )
+            abort_exc = exc
+        except Exception as exc:  # noqa: BLE001
+            err_msg = f"{type(exc).__name__}: {exc}"
+            store.execute(
+                "UPDATE ingestion_runs SET status = 'failed', error = ?, finished_at = ? WHERE run_id = ?",
+                (err_msg, datetime.now(UTC).isoformat(timespec="seconds"), run_id),
+            )
+            store.commit()
+            failed += 1
+            item_errors[item_ref] = err_msg
+            if on_item_done is not None:
+                on_item_done(item_ref, "failed", err_msg, ver_id, item_calls)
+            if fail_on_item_error:
+                abort_exc = exc
+
+    if pending:
+        # Execute in parallel up to concurrency; if graph_lock is None, serialize graph writes with a local lock.
+        local_lock = graph_lock or asyncio.Lock()
+
+        async def _run_wrapped(row: tuple[str, dict[str, Any], str, str, str, str]) -> None:
+            item_ref, art, url, _doc_id, ver_id, norm_body = row
+            nonlocal graph_lock
+            graph_lock = local_lock
+            await _process_one(item_ref, art, url, ver_id, norm_body)
+
+        await asyncio.gather(*(_run_wrapped(r) for r in pending))
+
+    if committed > 0:
+        _recompute_incident_clusters(store)
+
+    if abort_exc is not None:
+        raise abort_exc
+
+    return {
+        "committed": committed,
+        "skipped": skipped,
+        "failed": failed,
+        "claims_written": claims_written,
+        "llm_calls_used": llm_calls_used,
+        "errors": item_errors,
+        "known_at": known_at,
+    }
+
+
+async def ingest_incident_manifest(
+    *,
+    store: EvidenceStore,
+    gateway: GraphGateway,
+    manifest_path: str | Path,
+    llm: JSONLLMClient | None = None,
+    seed_extractions: dict[str, dict[str, Any]] | None = None,
+    batches: list[str] | None = None,
+    chunk_size: int = 512,
+    overlap: int = 64,
+    namespace: str = "casegraph",
+    prompt_version: str = EXTRACT_PROMPT_VERSION,
+) -> dict[str, Any]:
+    """Idempotently ingest staged batches from an incident manifest into L1 + L2."""
+    manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    batch_meta = {b["batch_id"]: b for b in manifest["batches"]}
+    selected_batches = set(batches) if batches is not None else set(batch_meta.keys())
+
+    committed = 0
+    skipped = 0
+    claims_written = 0
+    for batch_id in sorted(selected_batches):
+        batch_arts = [a for a in manifest["articles"] if a["batch_id"] == batch_id]
+        if not batch_arts:
+            continue
+        res = await ingest_batch(
+            store=store,
+            gateway=gateway,
+            articles=batch_arts,
+            known_at=batch_meta[batch_id]["known_at"],
+            profile=f"incident:{batch_id}",
+            llm=llm,
+            seed_extractions=seed_extractions,
+            incident_title=manifest.get("title"),
+            chunk_size=chunk_size,
+            overlap=overlap,
+            namespace=namespace,
+            prompt_version=prompt_version,
+            fail_on_item_error=True,
+        )
+        committed += res["committed"]
+        skipped += res["skipped"]
+        claims_written += res["claims_written"]
 
     return {
         "committed": committed,

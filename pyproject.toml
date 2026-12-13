@@ -11,6 +11,7 @@ requires-python = ">=3.11"
 dependencies = [
   "selfgraph[kuzu,llm]==0.3.0",
   "fastapi>=0.115",
+  "python-multipart==0.0.34",
   "uvicorn[standard]>=0.32",
   "streamlit>=1.40",
   "bm25s>=0.2",

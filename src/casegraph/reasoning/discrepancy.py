@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from itertools import combinations
 from typing import Any
 
-from casegraph.ingestion.extract import JSONLLMClient
+from casegraph.ingestion.extract import BudgetExceededError, JobCancelledError, JSONLLMClient
 from casegraph.storage.sqlite import EvidenceStore
 
 COMPARABLE_SLOTS = frozenset({"numeric", "temporal", "attribution"})
@@ -168,11 +170,15 @@ def detect_and_store_discrepancies(
     *,
     llm: JSONLLMClient,
     known_at: str | None = None,
+    max_llm_calls: int | None = None,
+    calls_used_out: list[int] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> list[DiscrepancyRecord]:
-    """Run trigger rule + LLM adjudication, persisting non-compatible discrepancies as unreviewed."""
+    """Run trigger rule + LLM adjudication, caching verdicts by claim pair in llm_cache."""
     pairs = find_candidate_pairs(store, known_at=known_at)
     now = datetime.now(UTC).isoformat(timespec="seconds")
     stored: list[DiscrepancyRecord] = []
+    calls_used = 0
 
     for a, b in pairs:
         did = _discrepancy_id(a.claim_key, b.claim_key)
@@ -199,7 +205,32 @@ def detect_and_store_discrepancies(
             )
             continue
 
-        verdict, explanation = adjudicate_pair(llm, a, b)
+        lo_ck, hi_ck = sorted((a.claim_key, b.claim_key))
+        pair_cache_key = f"adjudicate-v1|{lo_ck}|{hi_ck}|{llm.model}"
+        cached = store.execute(
+            "SELECT response FROM llm_cache WHERE cache_key = ?", (pair_cache_key,)
+        ).fetchone()
+        if cached is not None:
+            parsed = json.loads(cached["response"])
+            verdict = str(parsed.get("verdict") or "unclear")
+            explanation = str(parsed.get("explanation") or "")
+        else:
+            if cancel_check is not None and cancel_check():
+                if calls_used_out is not None:
+                    calls_used_out.append(calls_used)
+                raise JobCancelledError("cancelled")
+            if max_llm_calls is not None and calls_used >= max_llm_calls:
+                if calls_used_out is not None:
+                    calls_used_out.append(calls_used)
+                raise BudgetExceededError("budget_exceeded")
+            calls_used += 1
+            verdict, explanation = adjudicate_pair(llm, a, b)
+            store.execute(
+                "INSERT OR REPLACE INTO llm_cache(cache_key, response, model, created_at) VALUES (?,?,?,?)",
+                (pair_cache_key, json.dumps({"verdict": verdict, "explanation": explanation}), llm.model, now),
+            )
+            store.commit()
+
         if verdict == "compatible":
             # Compatible pairs (e.g. complementary police vs witness observations) are not flagged.
             continue
@@ -230,6 +261,8 @@ def detect_and_store_discrepancies(
                 created_at=now,
             )
         )
+    if calls_used_out is not None:
+        calls_used_out.append(calls_used)
     return stored
 
 
