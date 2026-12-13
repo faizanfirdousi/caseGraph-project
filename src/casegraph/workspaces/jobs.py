@@ -30,6 +30,11 @@ from casegraph.ingestion.extract import (
     resolve_canonical_url,
 )
 from casegraph.ingestion.normalize import normalize_body
+from casegraph.ingestion.pdf_extract import (
+    PDFTooLargeError,
+    PDFValidationError,
+    extract_pdf_document,
+)
 from casegraph.reasoning.discrepancy import detect_and_store_discrepancies
 from casegraph.storage.sqlite import (
     EvidenceStore,
@@ -56,7 +61,7 @@ MAX_ARTICLES_PER_REQUEST = 50
 MAX_ARTICLE_BODY_BYTES = 200 * 1024
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 MAX_QUEUED_JOBS_PER_WORKSPACE = 5
-ALLOWED_UPLOAD_EXTENSIONS = frozenset({".txt", ".md", ".json", ".html", ".htm"})
+ALLOWED_UPLOAD_EXTENSIONS = frozenset({".txt", ".md", ".json", ".html", ".htm", ".pdf"})
 ISO_DATE_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[T\s].*)?$")
 
 
@@ -226,8 +231,36 @@ def parse_uploaded_files(
         if ext not in ALLOWED_UPLOAD_EXTENSIONS:
             raise PayloadValidationError(
                 f"Unsupported file extension {ext!r} for upload {safe_display!r}; "
-                "allowed: .txt, .md, .json, .html."
+                "allowed: .txt, .md, .json, .html, .pdf."
             )
+
+        file_meta = {**default_meta, **meta_map.get(safe_display, {})}
+        if ext == ".pdf":
+            try:
+                pdf_doc = extract_pdf_document(content)
+            except PDFTooLargeError as exc:
+                raise PayloadTooLargeError(str(exc)) from exc
+            except PDFValidationError as exc:
+                raise PayloadValidationError(str(exc)) from exc
+            stem_title = Path(safe_display).stem.replace("_", " ").replace("-", " ").strip()
+            articles.append(
+                {
+                    "title": file_meta.get("title") or pdf_doc["title"] or stem_title,
+                    "publisher": file_meta.get("publisher", ""),
+                    "published_at": file_meta.get("published_at", ""),
+                    "canonical_url": file_meta.get("canonical_url"),
+                    "author": file_meta.get("author") or pdf_doc["author"] or None,
+                    "body": pdf_doc["body"],
+                    "page_spans": pdf_doc["page_spans"],
+                    "source_format": "pdf",
+                }
+            )
+            if len(articles) > MAX_ARTICLES_PER_REQUEST:
+                raise PayloadTooLargeError(
+                    f"Article count exceeds per-request cap of {MAX_ARTICLES_PER_REQUEST}."
+                )
+            continue
+
         try:
             text = content.decode("utf-8")
         except UnicodeDecodeError as exc:
@@ -235,7 +268,6 @@ def parse_uploaded_files(
                 f"Uploaded file {safe_display!r} is not valid UTF-8 text."
             ) from exc
 
-        file_meta = {**default_meta, **meta_map.get(safe_display, {})}
         if ext == ".json":
             try:
                 parsed = json.loads(text)
@@ -367,9 +399,14 @@ def inspect_articles(
         raw_body = raw_art.get("body")
         body_str = raw_body if isinstance(raw_body, str) else ""
         body_bytes = len(body_str.encode("utf-8"))
-        if body_bytes > MAX_ARTICLE_BODY_BYTES:
+        max_body = (
+            MAX_UPLOAD_BYTES
+            if raw_art.get("source_format") == "pdf"
+            else MAX_ARTICLE_BODY_BYTES
+        )
+        if body_bytes > max_body:
             raise PayloadTooLargeError(
-                f"Article #{idx + 1} ({title or 'untitled'}) body ({body_bytes} bytes) exceeds 200 KB cap ({MAX_ARTICLE_BODY_BYTES} bytes)."
+                f"Article #{idx + 1} ({title or 'untitled'}) body ({body_bytes} bytes) exceeds cap ({max_body} bytes)."
             )
 
         errors: list[str] = []
@@ -415,6 +452,10 @@ def inspect_articles(
             "retrieved_at": str(raw_art.get("retrieved_at") or "").strip() or None,
             "body": norm_body,
         }
+        if isinstance(raw_art.get("page_spans"), list):
+            clean_art["page_spans"] = raw_art["page_spans"]
+        if raw_art.get("source_format"):
+            clean_art["source_format"] = raw_art["source_format"]
         url = resolve_canonical_url(clean_art)
         doc_id = document_id_from_url(url)
         ver_id = version_id_for(doc_id, content_hash(norm_body))

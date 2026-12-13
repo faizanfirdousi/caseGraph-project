@@ -45,3 +45,8 @@ Recorded whenever an implementation detail has multiple valid approaches.
 - **Decision:** Stamp each job batch with an ISO-8601 UTC `known_at` guaranteed strictly greater than `MAX(known_at)` of previously committed runs (`+1s` floor), and map payload caps (`>50` articles, `>200 KB` body, `>5 MB` upload) to `413`, article schema/ISO-date errors to `422`, reached `spend_cap_usd` to `402`, queued-job limit (`5`) / archived workspace to `409`, and disabled ingest to `403`.
 - **Alternatives:** Raw wall-clock `now()` at `timespec="seconds"` or returning generic `400` for all errors.
 - **Why:** Rapid successive batches within the same second would otherwise merge into one snapshot; distinct semantic HTTP status codes let the UI surface targeted actionable errors.
+
+## P2-D5: Choice of `pypdf==7.3.1` over `pymupdf`
+- **Decision:** Use `pypdf==7.3.1` (pure-Python BSD-3 license) for PDF text extraction in `src/casegraph/ingestion/pdf_extract.py`.
+- **Alternatives:** `pymupdf` (MuPDF C++ bindings under AGPL-3.0).
+- **Why:** `pypdf` adds zero native C/C++ build dependencies, avoids AGPL-3.0 licensing issues for redistribution/deployment, detects encrypted PDFs natively (`reader.is_encrypted`), and supports per-page extraction with explicit page numbers and continuous document char offsets.

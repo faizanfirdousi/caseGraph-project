@@ -233,22 +233,28 @@
 
       <div id="ingest-upload-pane" class="hidden">
         <div class="field">
-          <label for="upload-files-input">Select files (.txt, .md, .json, .html; max 5 MB total)</label>
-          <input id="upload-files-input" type="file" multiple accept=".txt,.md,.json,.html,.htm" />
+          <label for="upload-files-input">Select files (.txt, .md, .json, .html, .pdf; max 5 MB total, PDF max 100 pages)</label>
+          <input id="upload-files-input" type="file" multiple accept=".txt,.md,.json,.html,.htm,.pdf" />
         </div>
         <div class="side">
           <div class="field">
-            <label for="upload-publisher">Default publisher (required for .txt/.md/.html)</label>
-            <input id="upload-publisher" type="text" placeholder="e.g. Harbor Dispatch" />
+            <label for="upload-title">Default title (optional; metadata or filename used if blank)</label>
+            <input id="upload-title" type="text" placeholder="Optional override title" />
           </div>
           <div class="field">
-            <label for="upload-published-at">Default published date (ISO, required for .txt/.md/.html)</label>
-            <input id="upload-published-at" type="text" placeholder="YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ" />
+            <label for="upload-publisher">Default publisher (required for .txt/.md/.html/.pdf)</label>
+            <input id="upload-publisher" type="text" placeholder="e.g. Harbor Dispatch" />
           </div>
         </div>
-        <div class="field">
-          <label for="upload-author">Default author (optional)</label>
-          <input id="upload-author" type="text" placeholder="Optional reporter/author" />
+        <div class="side">
+          <div class="field">
+            <label for="upload-published-at">Default published date (ISO, required for .txt/.md/.html/.pdf)</label>
+            <input id="upload-published-at" type="text" placeholder="YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ" />
+          </div>
+          <div class="field">
+            <label for="upload-author">Default author (optional)</label>
+            <input id="upload-author" type="text" placeholder="Optional reporter/author" />
+          </div>
         </div>
       </div>
 
@@ -790,9 +796,11 @@
       const filesInput = document.getElementById("upload-files-input");
       const fd = new FormData();
       Array.from(filesInput.files || []).forEach(f => fd.append("files", f));
+      const titleOverride = document.getElementById("upload-title").value.trim();
       const pub = document.getElementById("upload-publisher").value.trim();
       const pubAt = document.getElementById("upload-published-at").value.trim();
       const author = document.getElementById("upload-author").value.trim();
+      if (titleOverride) fd.append("title", titleOverride);
       if (pub) fd.append("publisher", pub);
       if (pubAt) fd.append("published_at", pubAt);
       if (author) fd.append("author", author);
@@ -1023,7 +1031,7 @@
     document.getElementById("ingest-close-btn").addEventListener("click", () => document.getElementById("ingest-modal").classList.add("hidden"));
     document.getElementById("ingest-preview-btn").addEventListener("click", runPreview);
     document.getElementById("ingest-confirm-btn").addEventListener("click", confirmIngest);
-    ["upload-files-input", "upload-publisher", "upload-published-at", "upload-author"].forEach(id => {
+    ["upload-files-input", "upload-title", "upload-publisher", "upload-published-at", "upload-author"].forEach(id => {
       document.getElementById(id).addEventListener("change", invalidatePreview);
       document.getElementById(id).addEventListener("input", invalidatePreview);
     });

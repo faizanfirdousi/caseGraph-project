@@ -529,13 +529,38 @@ async def ingest_batch(
             "SELECT 1 FROM passages WHERE version_id = ? LIMIT 1", (ver_id,)
         ).fetchone()
         if not existing_passages:
-            for chunk in chunk_text(norm_body, chunk_size=chunk_size, overlap=overlap):
-                pid = f"{ver_id[:16]}:{chunk.ordinal}"
-                store.execute(
-                    "INSERT INTO passages(passage_id, version_id, ordinal, char_start, char_end, text) "
-                    "VALUES (?,?,?,?,?,?)",
-                    (pid, ver_id, chunk.ordinal, chunk.char_start, chunk.char_end, chunk.text),
-                )
+            page_spans = art.get("page_spans")
+            if isinstance(page_spans, list) and page_spans:
+                next_ord = 0
+                for p_span in page_spans:
+                    p_num = int(p_span["page"])
+                    p_start = int(p_span["char_start"])
+                    p_end = int(p_span["char_end"])
+                    slice_text = norm_body[p_start:p_end]
+                    for chunk in chunk_text(slice_text, chunk_size=chunk_size, overlap=overlap):
+                        pid = f"{ver_id[:16]}:{next_ord}"
+                        store.execute(
+                            "INSERT INTO passages(passage_id, version_id, ordinal, char_start, char_end, text, page) "
+                            "VALUES (?,?,?,?,?,?,?)",
+                            (
+                                pid,
+                                ver_id,
+                                next_ord,
+                                p_start + chunk.char_start,
+                                p_start + chunk.char_end,
+                                chunk.text,
+                                p_num,
+                            ),
+                        )
+                        next_ord += 1
+            else:
+                for chunk in chunk_text(norm_body, chunk_size=chunk_size, overlap=overlap):
+                    pid = f"{ver_id[:16]}:{chunk.ordinal}"
+                    store.execute(
+                        "INSERT INTO passages(passage_id, version_id, ordinal, char_start, char_end, text) "
+                        "VALUES (?,?,?,?,?,?)",
+                        (pid, ver_id, chunk.ordinal, chunk.char_start, chunk.char_end, chunk.text),
+                    )
         prepared.append((item_ref, art, url, doc_id, ver_id, norm_body))
 
     _recompute_incident_clusters(store)
