@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>CaseGraph — FICTIONAL Evidence Workspace</title>
+  <title>CaseGraph — Evidence Workspace</title>
   <style>
     :root {
       --bg: #0f141b;
@@ -26,8 +26,11 @@
       background: #422b09; border-bottom: 2px solid var(--warn); color: #ffd996;
       padding: 8px 18px; font-weight: 600; font-size: 0.9rem; letter-spacing: 0.02em;
     }
+    .banner.real {
+      background: #13253a; border-bottom-color: var(--accent); color: #cfe6ff;
+    }
     .wrap { max-width: 1080px; margin: 0 auto; padding: 20px 18px 48px; }
-    header { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+    header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 16px; }
     h1 { margin: 0; font-size: 1.45rem; }
     .meta { color: var(--muted); font-size: 0.85rem; }
     .tabs { display: flex; gap: 8px; margin-bottom: 16px; border-bottom: 1px solid var(--border); padding-bottom: 10px; }
@@ -41,13 +44,15 @@
       padding: 16px; margin-bottom: 14px;
     }
     .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
-    input, select, button {
+    input, select, textarea, button {
       background: #0e141d; color: var(--text); border: 1px solid var(--border);
       border-radius: 6px; padding: 9px 11px; font-size: 0.95rem;
     }
     input[type="text"] { flex: 1; min-width: 240px; }
+    textarea { width: 100%; font-family: inherit; resize: vertical; }
     button { background: var(--accent); color: #071320; font-weight: 700; border: none; cursor: pointer; }
     button.secondary { background: #222d3d; color: var(--text); border: 1px solid var(--border); font-weight: 600; }
+    button.danger { background: #3b1c1f; color: #ffb3b3; border: 1px solid #75343b; font-weight: 600; }
     .badge {
       display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 0.78rem;
       font-weight: 700; text-transform: uppercase; background: #263345; color: var(--text);
@@ -61,10 +66,21 @@
     .signal strong { display: block; color: var(--muted); font-size: 0.75rem; text-transform: uppercase; margin-bottom: 4px; }
     .quote-box { background: #101720; border-left: 3px solid var(--accent); padding: 10px 12px; margin-top: 8px; border-radius: 4px; }
     mark { background: var(--mark); color: var(--text); padding: 1px 3px; border-radius: 3px; }
-    .hidden { display: none; }
+    .hidden { display: none !important; }
     .side { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
     @media (max-width: 720px) { .side { grid-template-columns: 1fr; } }
-    pre { white-space: pre-wrap; font-family: inherit; margin: 6px 0 0; font-size: 0.9rem; }
+    .modal-backdrop {
+      position: fixed; inset: 0; background: rgba(5, 9, 14, 0.72);
+      display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 50;
+    }
+    .modal {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+      padding: 18px; width: 100%; max-width: 460px;
+    }
+    .modal h2 { margin: 0 0 12px; font-size: 1.15rem; }
+    .field { margin-bottom: 12px; }
+    .field label { display: block; font-size: 0.85rem; color: var(--muted); margin-bottom: 4px; }
+    .field input { width: 100%; }
   </style>
 </head>
 <body>
@@ -74,6 +90,13 @@
       <div>
         <h1>CaseGraph Evidence Workspace</h1>
         <div class="meta" id="health-meta">Connecting...</div>
+      </div>
+      <div class="row">
+        <label class="meta" for="ws-select">Case:</label>
+        <select id="ws-select" aria-label="Workspace selector"></select>
+        <button id="new-ws-btn">+ New case</button>
+        <button class="secondary" id="export-ws-btn">Export ZIP</button>
+        <button class="danger" id="archive-ws-btn">Archive</button>
       </div>
     </header>
 
@@ -117,10 +140,48 @@
     </section>
   </div>
 
+  <div id="new-ws-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="new-ws-title">
+    <div class="modal">
+      <h2 id="new-ws-title">Create New Case Workspace</h2>
+      <div class="field">
+        <label for="new-ws-name">Case name</label>
+        <input id="new-ws-name" type="text" placeholder="e.g. Rivergate Freight Incident" />
+      </div>
+      <div class="field">
+        <label for="new-ws-desc">Description (optional)</label>
+        <textarea id="new-ws-desc" rows="3" placeholder="Brief scope of this investigation"></textarea>
+      </div>
+      <div id="new-ws-err" class="meta" style="color:var(--bad); margin-bottom:10px;"></div>
+      <div class="row" style="justify-content:flex-end;">
+        <button class="secondary" id="new-ws-cancel">Cancel</button>
+        <button id="new-ws-submit">Create</button>
+      </div>
+    </div>
+  </div>
+
   <script>
+    let currentWsId = null;
+    let workspacesList = [];
+
     function esc(s) {
       return String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
     }
+
+    function wsFromHash() {
+      const m = (window.location.hash || "").match(/ws=([a-f0-9]{32})/);
+      return m ? m[1] : null;
+    }
+
+    function setWsHash(wsId) {
+      if (wsId && window.location.hash !== `#ws=${wsId}`) {
+        window.location.hash = `ws=${wsId}`;
+      }
+    }
+
+    function wsPath(suffix) {
+      return `/workspaces/${encodeURIComponent(currentWsId)}${suffix}`;
+    }
+
     document.querySelectorAll(".tab").forEach(btn => {
       btn.addEventListener("click", () => {
         document.querySelectorAll(".tab").forEach(b => b.classList.remove("active"));
@@ -128,9 +189,11 @@
         ["ask", "snapshots", "discrepancies"].forEach(t => {
           document.getElementById("tab-" + t).classList.toggle("hidden", btn.dataset.tab !== t);
         });
+        if (btn.dataset.tab === "snapshots") runDiff();
         if (btn.dataset.tab === "discrepancies") loadDiscrepancies();
       });
     });
+
     document.querySelectorAll(".ex-q").forEach(btn => {
       btn.addEventListener("click", () => {
         document.getElementById("q-input").value = btn.dataset.q;
@@ -138,16 +201,49 @@
       });
     });
 
-    async function init() {
-      const h = await (await fetch("/healthz")).json();
-      document.getElementById("notice-banner").textContent = h.notice || "FICTIONAL INCIDENT WORKSPACE";
-      document.getElementById("health-meta").textContent =
-        `backend=${h.backend} · answer_mode=${h.answer_mode} · snapshots=${h.snapshots} · discrepancies=${h.discrepancies}`;
+    async function refreshWorkspaces(preferredId) {
+      const data = await (await fetch("/workspaces")).json();
+      workspacesList = data.workspaces || [];
+      const sel = document.getElementById("ws-select");
+      sel.innerHTML = "";
+      workspacesList.forEach(w => {
+        sel.add(new Option(`${w.name} (${w.slug})`, w.workspace_id));
+      });
 
-      const snaps = (await (await fetch("/snapshots")).json()).snapshots || [];
+      const candidate = preferredId || wsFromHash() || data.default_workspace_id;
+      const found = workspacesList.find(w => w.workspace_id === candidate) || workspacesList[0];
+      if (!found) return;
+      currentWsId = found.workspace_id;
+      sel.value = currentWsId;
+      setWsHash(currentWsId);
+      updateBanner(found);
+      await loadWorkspaceScope();
+    }
+
+    function updateBanner(ws) {
+      const banner = document.getElementById("notice-banner");
+      banner.textContent = ws.notice || "CASE WORKSPACE — ATTRIBUTE, NEVER ASSERT";
+      banner.classList.toggle("real", !ws.fictional);
+    }
+
+    async function loadWorkspaceScope() {
+      if (!currentWsId) return;
+      const h = await (await fetch("/healthz")).json();
+      const activeWs = workspacesList.find(w => w.workspace_id === currentWsId);
+      const snapRes = await (await fetch(wsPath("/snapshots"))).json();
+      const snaps = snapRes.snapshots || [];
+      const discRes = await (await fetch(wsPath("/discrepancies"))).json();
+      const nDisc = (discRes.discrepancies || []).length;
+
+      document.getElementById("health-meta").textContent =
+        `case=${activeWs ? activeWs.slug : currentWsId.slice(0, 8)} · backend=${h.backend} · answer_mode=${h.answer_mode} · snapshots=${snaps.length} · discrepancies=${nDisc}`;
+
       const snapSel = document.getElementById("snap-select");
       const sinceSel = document.getElementById("diff-since");
       const untilSel = document.getElementById("diff-until");
+      snapSel.innerHTML = '<option value="">Latest snapshot</option>';
+      sinceSel.innerHTML = "";
+      untilSel.innerHTML = "";
       snaps.forEach((s, idx) => {
         const label = `${s.known_at} (${s.n_documents} docs, ${s.n_claims} claims)`;
         snapSel.add(new Option(label, s.known_at));
@@ -156,20 +252,29 @@
         if (idx === 0) sinceSel.value = s.known_at;
         if (idx === snaps.length - 1) untilSel.value = s.known_at;
       });
+
+      document.getElementById("ask-result").innerHTML = "";
+      await runDiff();
+      await loadDiscrepancies();
     }
 
     async function runAsk() {
+      if (!currentWsId) return;
       const question = document.getElementById("q-input").value.trim();
       const known_at = document.getElementById("snap-select").value || null;
       const as_of = document.getElementById("asof-input").value.trim() || null;
       const box = document.getElementById("ask-result");
       box.innerHTML = `<div class="card">Running retrieval &amp; citation verifier...</div>`;
-      const res = await fetch("/ask", {
+      const res = await fetch(wsPath("/ask"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ question, known_at, as_of }),
       });
       const data = await res.json();
+      if (!res.ok) {
+        box.innerHTML = `<div class="card" style="color:var(--bad);">${esc(data.detail || "Request failed")}</div>`;
+        return;
+      }
       const sig = data.confidence_signals || {};
       const claimsHtml = (data.claims || []).map(c => `
         <div class="quote-box">
@@ -210,15 +315,20 @@
     async function runDiff() {
       const since = document.getElementById("diff-since").value;
       const until = document.getElementById("diff-until").value;
-      const res = await fetch(`/diff?since=${encodeURIComponent(since)}&until=${encodeURIComponent(until)}`);
+      const out = document.getElementById("diff-result");
+      if (!currentWsId || !since || !until) {
+        out.innerHTML = `<div class="card meta">No snapshots committed in this workspace yet.</div>`;
+        return;
+      }
+      const res = await fetch(wsPath(`/diff?since=${encodeURIComponent(since)}&until=${encodeURIComponent(until)}`));
       const d = await res.json();
       const added = (d.added || []).map(c =>
-        `<div class="quote-box" style="border-left-color:var(--ok);"><strong>${esc(c.subject_id)} · ${esc(c.predicate)}</strong> = ${esc(c.value_raw)}<div class="meta">${esc(c.publisher)} — "${esc(c.quote)}"</div></div>`
+        `<div class="quote-box" style="border-left-color:var(--ok);"><strong>${esc(c.subject_id)} · ${esc(c.predicate)}</strong> = ${esc(c.value_raw)} <span class="badge">${esc(c.review_status || "unreviewed")}</span><div class="meta">Attributed to ${esc(c.attributed_to || c.publisher)} — "${esc(c.quote)}"</div></div>`
       ).join("") || `<div class="meta">None</div>`;
       const retired = (d.retired || []).map(c =>
-        `<div class="quote-box" style="border-left-color:var(--muted);">${esc(c.subject_id)} · ${esc(c.predicate)} = ${esc(c.value_raw)}</div>`
+        `<div class="quote-box" style="border-left-color:var(--muted);">${esc(c.subject_id)} · ${esc(c.predicate)} = ${esc(c.value_raw)} <span class="badge">${esc(c.review_status || "unreviewed")}</span></div>`
       ).join("") || `<div class="meta">None</div>`;
-      document.getElementById("diff-result").innerHTML = `
+      out.innerHTML = `
         <div class="card">
           <h3>Added claims (${(d.added || []).length})</h3>${added}
           <h3 style="margin-top:16px;">Retired claims (${(d.retired || []).length})</h3>${retired}
@@ -227,7 +337,8 @@
     }
 
     async function loadDiscrepancies() {
-      const data = await (await fetch("/discrepancies")).json();
+      if (!currentWsId) return;
+      const data = await (await fetch(wsPath("/discrepancies"))).json();
       const items = data.discrepancies || [];
       document.getElementById("disc-list").innerHTML = items.map(d => `
         <div class="card">
@@ -241,12 +352,12 @@
           <p class="meta">${esc(d.explanation)}</p>
           <div class="side">
             <div class="quote-box">
-              <div class="meta">${esc(d.claim_a?.publisher)} · ${esc(d.claim_a?.published_at)}</div>
+              <div class="meta">Attributed to ${esc(d.claim_a?.attributed_to || d.claim_a?.publisher)} · ${esc(d.claim_a?.published_at)}</div>
               <div><strong>${esc(d.claim_a?.value_raw)}</strong></div>
               <div>"${esc(d.claim_a?.quote)}"</div>
             </div>
             <div class="quote-box">
-              <div class="meta">${esc(d.claim_b?.publisher)} · ${esc(d.claim_b?.published_at)}</div>
+              <div class="meta">Attributed to ${esc(d.claim_b?.attributed_to || d.claim_b?.publisher)} · ${esc(d.claim_b?.published_at)}</div>
               <div><strong>${esc(d.claim_b?.value_raw)}</strong></div>
               <div>"${esc(d.claim_b?.quote)}"</div>
             </div>
@@ -257,11 +368,11 @@
             <button class="secondary rev-btn" data-id="${esc(d.discrepancy_id)}" data-st="needs_evidence">Needs evidence</button>
           </div>
         </div>
-      `).join("") || `<div class="card">No discrepancies detected.</div>`;
+      `).join("") || `<div class="card meta">No discrepancies detected in this workspace.</div>`;
 
       document.querySelectorAll(".rev-btn").forEach(btn => {
         btn.addEventListener("click", async () => {
-          await fetch(`/discrepancies/${encodeURIComponent(btn.dataset.id)}/reviews`, {
+          await fetch(wsPath(`/discrepancies/${encodeURIComponent(btn.dataset.id)}/reviews`), {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ status: btn.dataset.st }),
@@ -271,10 +382,66 @@
       });
     }
 
+    document.getElementById("ws-select").addEventListener("change", async (e) => {
+      currentWsId = e.target.value;
+      setWsHash(currentWsId);
+      const activeWs = workspacesList.find(w => w.workspace_id === currentWsId);
+      if (activeWs) updateBanner(activeWs);
+      await loadWorkspaceScope();
+    });
+
+    window.addEventListener("hashchange", () => {
+      const hId = wsFromHash();
+      if (hId && hId !== currentWsId) refreshWorkspaces(hId);
+    });
+
+    document.getElementById("export-ws-btn").addEventListener("click", () => {
+      if (currentWsId) window.location.href = wsPath("/export");
+    });
+
+    document.getElementById("archive-ws-btn").addEventListener("click", async () => {
+      if (!currentWsId) return;
+      if (workspacesList.length <= 1) {
+        alert("Create another active case before archiving the only active case.");
+        return;
+      }
+      await fetch(wsPath("/archive"), { method: "POST" });
+      await refreshWorkspaces(null);
+    });
+
+    const modal = document.getElementById("new-ws-modal");
+    document.getElementById("new-ws-btn").addEventListener("click", () => {
+      document.getElementById("new-ws-name").value = "";
+      document.getElementById("new-ws-desc").value = "";
+      document.getElementById("new-ws-err").textContent = "";
+      modal.classList.remove("hidden");
+    });
+    document.getElementById("new-ws-cancel").addEventListener("click", () => modal.classList.add("hidden"));
+    document.getElementById("new-ws-submit").addEventListener("click", async () => {
+      const name = document.getElementById("new-ws-name").value.trim();
+      const description = document.getElementById("new-ws-desc").value.trim();
+      const errEl = document.getElementById("new-ws-err");
+      if (!name) {
+        errEl.textContent = "Case name is required.";
+        return;
+      }
+      const res = await fetch("/workspaces", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, description }),
+      });
+      const body = await res.json();
+      if (!res.ok) {
+        errEl.textContent = body.detail || "Failed to create workspace.";
+        return;
+      }
+      modal.classList.add("hidden");
+      await refreshWorkspaces(body.workspace_id);
+    });
+
     document.getElementById("ask-btn").addEventListener("click", runAsk);
     document.getElementById("diff-btn").addEventListener("click", runDiff);
-    init().then(runDiff);
+    refreshWorkspaces();
   </script>
 </body>
 </html>
-
