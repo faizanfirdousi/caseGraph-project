@@ -707,6 +707,7 @@ async def ingest_incident_manifest(
     overlap: int = 64,
     namespace: str = "casegraph",
     prompt_version: str = EXTRACT_PROMPT_VERSION,
+    graph_lock: asyncio.Lock | None = None,
 ) -> dict[str, Any]:
     """Idempotently ingest staged batches from an incident manifest into L1 + L2."""
     manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
@@ -733,6 +734,7 @@ async def ingest_incident_manifest(
             overlap=overlap,
             namespace=namespace,
             prompt_version=prompt_version,
+            graph_lock=graph_lock,
             fail_on_item_error=True,
         )
         committed += res["committed"]

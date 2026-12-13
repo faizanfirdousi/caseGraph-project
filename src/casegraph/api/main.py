@@ -2,19 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import tempfile
 import uuid
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 from dotenv import dotenv_values
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from starlette.datastructures import UploadFile
 
 from casegraph.config import load_env
 from casegraph.graph.gateway import GatewayConfig, GraphGateway
@@ -37,6 +40,28 @@ from casegraph.reasoning.snapshot import (
 )
 from casegraph.storage.cache import DiskCache
 from casegraph.storage.sqlite import EvidenceStore
+from casegraph.workspaces.jobs import (
+    MAX_UPLOAD_BYTES,
+    IngestDisabledError,
+    JobNotFoundError,
+    JobStateError,
+    JobWorker,
+    PayloadTooLargeError,
+    PayloadValidationError,
+    SpendCapExceededError,
+    TooManyQueuedJobsError,
+    cancel_job,
+    enqueue_ingest_job,
+    get_job,
+    ingest_enabled,
+    list_jobs,
+    list_workspace_documents,
+    parse_uploaded_files,
+    preview_ingest,
+    recover_interrupted_jobs,
+    require_ingest_enabled,
+    retry_job,
+)
 from casegraph.workspaces.manager import (
     InvalidWorkspaceInputError,
     WorkspaceArchivedError,
@@ -265,14 +290,14 @@ async def bootstrap_manager(
                         seed_data = fictional_seed_extractions()
                     if llm_client is None and seed_data is not None:
                         llm_client = _DemoSeedFallbackLLM()
-                    async with handle.graph_lock:
-                        await ingest_incident_manifest(
-                            store=handle.store,
-                            gateway=handle.gateway,
-                            manifest_path=manifest_path,
-                            llm=llm_client,
-                            seed_extractions=seed_data,
-                        )
+                    await ingest_incident_manifest(
+                        store=handle.store,
+                        gateway=handle.gateway,
+                        manifest_path=manifest_path,
+                        llm=llm_client,
+                        seed_extractions=seed_data,
+                        graph_lock=handle.graph_lock,
+                    )
                     if llm_client is not None:
                         detect_and_store_discrepancies(handle.store, llm=llm_client)
 
@@ -289,6 +314,93 @@ def _map_ws_error(exc: Exception) -> HTTPException:
     if isinstance(exc, InvalidWorkspaceInputError):
         return HTTPException(status_code=422, detail=str(exc))
     return HTTPException(status_code=400, detail=str(exc))
+
+
+def _map_job_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, IngestDisabledError):
+        return HTTPException(status_code=403, detail=str(exc))
+    if isinstance(exc, PayloadTooLargeError):
+        return HTTPException(status_code=413, detail=str(exc))
+    if isinstance(exc, PayloadValidationError):
+        return HTTPException(
+            status_code=422,
+            detail={"message": str(exc), "item_errors": exc.item_errors},
+        )
+    if isinstance(exc, SpendCapExceededError):
+        return HTTPException(status_code=402, detail=f"budget_exceeded: {exc}")
+    if isinstance(exc, (TooManyQueuedJobsError, JobStateError)):
+        return HTTPException(status_code=409, detail=str(exc))
+    if isinstance(exc, JobNotFoundError):
+        return HTTPException(status_code=404, detail=str(exc))
+    return _map_ws_error(exc)
+
+
+async def _parse_ingest_request(request: Request) -> tuple[list[dict[str, Any]], int | None]:
+    """Parse either application/json or multipart/form-data file uploads safely."""
+    ctype = (request.headers.get("content-type") or "").lower()
+    if "multipart/form-data" in ctype:
+        form = await request.form()
+        raw_files: list[UploadFile] = []
+        for key in ("files", "file"):
+            for item in form.getlist(key):
+                if isinstance(item, UploadFile):
+                    raw_files.append(item)
+        if not raw_files:
+            raise PayloadValidationError("No uploaded files found under 'files' form field.")
+
+        total_bytes = 0
+        file_pairs: list[tuple[str, bytes]] = []
+        for up in raw_files:
+            chunk = await up.read(MAX_UPLOAD_BYTES + 1)
+            if len(chunk) > MAX_UPLOAD_BYTES:
+                raise PayloadTooLargeError(
+                    f"Uploaded file exceeds 5 MB cap ({MAX_UPLOAD_BYTES} bytes)."
+                )
+            total_bytes += len(chunk)
+            if total_bytes > MAX_UPLOAD_BYTES:
+                raise PayloadTooLargeError(
+                    f"Total upload size exceeds 5 MB cap ({MAX_UPLOAD_BYTES} bytes)."
+                )
+            file_pairs.append((up.filename or "upload.txt", chunk))
+
+        meta_by_name: dict[str, dict[str, Any]] = {}
+        raw_meta = form.get("metadata_json") or form.get("meta_json")
+        if isinstance(raw_meta, str) and raw_meta.strip():
+            try:
+                loaded_meta = json.loads(raw_meta)
+                if isinstance(loaded_meta, dict):
+                    meta_by_name = {
+                        Path(str(k)).name: v for k, v in loaded_meta.items() if isinstance(v, dict)
+                    }
+            except json.JSONDecodeError as exc:
+                raise PayloadValidationError(f"Invalid metadata_json: {exc}") from exc
+
+        defaults: dict[str, Any] = {}
+        for fld in ("title", "publisher", "published_at", "canonical_url", "author"):
+            val = form.get(fld)
+            if isinstance(val, str) and val.strip():
+                defaults[fld] = val.strip()
+
+        raw_cap = form.get("max_llm_calls")
+        cap = int(raw_cap) if isinstance(raw_cap, str) and raw_cap.strip().isdigit() else None
+        articles = parse_uploaded_files(
+            file_pairs, metadata_by_name=meta_by_name, defaults=defaults
+        )
+        return articles, cap
+
+    raw_body = await request.body()
+    if len(raw_body) > MAX_UPLOAD_BYTES * 3:
+        raise PayloadTooLargeError("Request JSON body exceeds payload size limit.")
+    try:
+        payload = json.loads(raw_body.decode("utf-8") if raw_body else "{}")
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise PayloadValidationError(f"Invalid JSON request body: {exc}") from exc
+
+    if not isinstance(payload, dict) or "articles" not in payload:
+        raise PayloadValidationError("JSON body must be an object containing 'articles'.")
+    articles = payload["articles"]
+    max_calls = payload.get("max_llm_calls")
+    return articles, int(max_calls) if isinstance(max_calls, int) else None
 
 
 def _claim_review_map(store: EvidenceStore) -> dict[str, str]:
@@ -392,17 +504,29 @@ class _StaticStateManagerAdapter:
 def create_app(
     state: WorkspaceState | None = None,
     manager: WorkspaceManager | None = None,
+    llm_factory: Callable[[], Any] | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         if manager is not None:
             app.state.ws_manager = manager
-            yield
+            worker = None
+            if hasattr(manager, "peek_next_pending_job"):
+                await recover_interrupted_jobs(manager)
+                worker = JobWorker(manager, llm_factory=llm_factory)
+                worker.start(asyncio.get_running_loop())
+            app.state.job_worker = worker
+            try:
+                yield
+            finally:
+                if worker is not None:
+                    await asyncio.to_thread(worker.stop)
             return
         if state is not None:
             with tempfile.TemporaryDirectory() as tmp:
                 adapter = _StaticStateManagerAdapter(state, Path(tmp))
                 app.state.ws_manager = adapter
+                app.state.job_worker = None
                 try:
                     yield
                 finally:
@@ -410,9 +534,14 @@ def create_app(
             return
         mgr = await bootstrap_manager()
         app.state.ws_manager = mgr
+        await recover_interrupted_jobs(mgr)
+        worker = JobWorker(mgr, llm_factory=llm_factory)
+        worker.start(asyncio.get_running_loop())
+        app.state.job_worker = worker
         try:
             yield
         finally:
+            await asyncio.to_thread(worker.stop)
             await mgr.close_all()
 
     app = FastAPI(title="CaseGraph Workspace API", version="0.2.0", lifespan=lifespan)
@@ -451,6 +580,7 @@ def create_app(
                 "workspaces": len(all_ws),
                 "open_workspaces": len(mgr.open_workspace_ids()),
                 "max_open_workspaces": mgr.max_open,
+                "ingest_enabled": ingest_enabled(),
             }
 
     # --- Workspace CRUD & Lifecycle ---
@@ -475,6 +605,36 @@ def create_app(
             return meta.to_dict()
         except Exception as exc:
             raise _map_ws_error(exc) from exc
+
+    @app.post("/workspaces/sample", status_code=202)
+    async def api_create_sample_workspace() -> dict[str, Any]:
+        mgr = _mgr()
+        try:
+            require_ingest_enabled()
+            if not DEFAULT_MANIFEST.exists():
+                raise HTTPException(status_code=404, detail="Sample manifest not found.")
+            manifest = json.loads(DEFAULT_MANIFEST.read_text(encoding="utf-8"))
+            articles = manifest.get("articles", [])
+            suffix = uuid.uuid4().hex[:6]
+            meta = mgr.create_workspace(
+                name=f"Port Meridian sample ({suffix})",
+                description="Fictional Port Meridian crane collapse sample case",
+                profile="incident",
+                fictional=bool(manifest.get("fictional", True)),
+                notice=str(
+                    manifest.get("label") or "FICTIONAL INCIDENT WORKSPACE — SYNTHETIC DATA ONLY"
+                ),
+            )
+            async with mgr.lease(meta.workspace_id) as ws:
+                job_id = enqueue_ingest_job(mgr, ws, articles)
+            worker = getattr(app.state, "job_worker", None)
+            if worker is not None:
+                worker.wake()
+            return {"workspace": meta.to_dict(), "job_id": job_id, "status": "queued"}
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise _map_job_error(exc) from exc
 
     @app.get("/workspaces/{workspace_id}")
     def api_get_workspace(workspace_id: str) -> dict[str, Any]:
@@ -790,6 +950,102 @@ def create_app(
     ) -> dict[str, Any]:
         return await _do_review(workspace_id, discrepancy_id, req)
 
+    @app.post("/workspaces/{workspace_id}/ingest/preview")
+    async def ws_ingest_preview(workspace_id: str, request: Request) -> dict[str, Any]:
+        mgr = _mgr()
+        try:
+            require_ingest_enabled()
+            articles, _cap = await _parse_ingest_request(request)
+            async with mgr.lease(workspace_id) as ws:
+                if ws.meta.status == "archived":
+                    raise WorkspaceArchivedError(
+                        f"Workspace {workspace_id} is archived and read-only."
+                    )
+                res = preview_ingest(ws.store, articles)
+                res["workspace_id"] = ws.workspace_id
+                return res
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise _map_job_error(exc) from exc
+
+    @app.post("/workspaces/{workspace_id}/ingest", status_code=202)
+    async def ws_ingest(workspace_id: str, request: Request) -> dict[str, Any]:
+        mgr = _mgr()
+        try:
+            require_ingest_enabled()
+            articles, max_calls = await _parse_ingest_request(request)
+            async with mgr.lease(workspace_id) as ws:
+                job_id = enqueue_ingest_job(mgr, ws, articles, max_llm_calls=max_calls)
+            worker = getattr(app.state, "job_worker", None)
+            if worker is not None:
+                worker.wake()
+            return {"job_id": job_id, "status": "queued", "workspace_id": workspace_id}
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise _map_job_error(exc) from exc
+
+    @app.get("/workspaces/{workspace_id}/jobs")
+    async def ws_list_jobs(workspace_id: str) -> dict[str, Any]:
+        mgr = _mgr()
+        try:
+            async with mgr.lease(workspace_id) as ws:
+                return {"workspace_id": ws.workspace_id, "jobs": list_jobs(ws.store)}
+        except Exception as exc:
+            raise _map_job_error(exc) from exc
+
+    @app.get("/workspaces/{workspace_id}/jobs/{job_id}")
+    async def ws_get_job(workspace_id: str, job_id: str) -> dict[str, Any]:
+        mgr = _mgr()
+        try:
+            async with mgr.lease(workspace_id) as ws:
+                info = get_job(ws.store, job_id)
+                info["workspace_id"] = ws.workspace_id
+                return info
+        except Exception as exc:
+            raise _map_job_error(exc) from exc
+
+    @app.post("/workspaces/{workspace_id}/jobs/{job_id}/cancel")
+    async def ws_cancel_job(workspace_id: str, job_id: str) -> dict[str, Any]:
+        mgr = _mgr()
+        try:
+            require_ingest_enabled()
+            async with mgr.lease(workspace_id) as ws:
+                info = cancel_job(mgr, ws, job_id)
+                info["workspace_id"] = ws.workspace_id
+                return info
+        except Exception as exc:
+            raise _map_job_error(exc) from exc
+
+    @app.post("/workspaces/{workspace_id}/jobs/{job_id}/retry")
+    async def ws_retry_job(workspace_id: str, job_id: str, max_llm_calls: int | None = None) -> dict[str, Any]:
+        mgr = _mgr()
+        try:
+            require_ingest_enabled()
+            async with mgr.lease(workspace_id) as ws:
+                info = retry_job(mgr, ws, job_id, max_llm_calls=max_llm_calls)
+                info["workspace_id"] = ws.workspace_id
+            worker = getattr(app.state, "job_worker", None)
+            if worker is not None:
+                worker.wake()
+            return info
+        except Exception as exc:
+            raise _map_job_error(exc) from exc
+
+    @app.get("/workspaces/{workspace_id}/documents")
+    async def ws_list_documents(workspace_id: str) -> dict[str, Any]:
+        mgr = _mgr()
+        try:
+            async with mgr.lease(workspace_id) as ws:
+                return {
+                    "workspace_id": ws.workspace_id,
+                    "fictional": ws.fictional,
+                    "documents": list_workspace_documents(ws.store),
+                }
+        except Exception as exc:
+            raise _map_job_error(exc) from exc
+
     @app.get("/workspaces/{workspace_id}/documents/{version_id}")
     async def ws_document_detail(workspace_id: str, version_id: str) -> dict[str, Any]:
         return await _do_document(workspace_id, version_id)
@@ -819,6 +1075,17 @@ def create_app(
     @app.post("/discrepancies/{discrepancy_id}/reviews")
     async def review_discrepancy(discrepancy_id: str, req: ReviewRequest) -> dict[str, Any]:
         return await _do_review(_mgr().default_workspace_id(), discrepancy_id, req)
+
+    @app.get("/documents")
+    async def list_documents_legacy() -> dict[str, Any]:
+        mgr = _mgr()
+        ws_id = mgr.default_workspace_id()
+        async with mgr.lease(ws_id) as ws:
+            return {
+                "workspace_id": ws.workspace_id,
+                "fictional": ws.fictional,
+                "documents": list_workspace_documents(ws.store),
+            }
 
     @app.get("/documents/{version_id}")
     async def document_detail(version_id: str) -> dict[str, Any]:
