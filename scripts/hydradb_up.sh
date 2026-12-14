@@ -6,8 +6,8 @@ TOKEN="${HYDRADB_TOKEN:-local-development-token-32-bytes}"
 IMAGE="${HYDRADB_IMAGE:-ghcr.io/hydra-db/hydradb:0.5.0}"
 NAME="${HYDRADB_CONTAINER:-hydradb}"
 
-docker volume create hydradb-data >/dev/null
-docker run --rm -v hydradb-data:/data alpine sh -c "
+docker volume create ${HYDRADB_VOLUME:-hydradb-data} >/dev/null
+docker run --rm -v ${HYDRADB_VOLUME:-hydradb-data}:/data alpine sh -c "
   if [ ! -f /data/auth-token ]; then
     printf '%s\n' '${TOKEN}' > /data/auth-token
     chmod 600 /data/auth-token
@@ -19,7 +19,7 @@ docker run --rm -v hydradb-data:/data alpine sh -c "
 docker rm -f "${NAME}" >/dev/null 2>&1 || true
 docker run -d --name "${NAME}" \
   -p 127.0.0.1:7687:7687 -p 127.0.0.1:8443:8443 -p 127.0.0.1:9090:9090 \
-  -v hydradb-data:/data \
+  -v ${HYDRADB_VOLUME:-hydradb-data}:/data \
   -e CLOUD_PROVIDER=local -e LOCAL_PATH=/data \
   -e GRAPH_NAMESPACE=default -e GRAPH_ID=default \
   -e GRAPH_CELL_ID=cell-0 -e GRAPH_CELLS=cell-0 -e GRAPH_NODE_ID=node-0 \

@@ -67,8 +67,18 @@ class RawCall:
 _TRUNCATED_EDGES = object()
 _BULK_NODE_LIMIT = 150_000
 _BULK_EDGE_LIMIT = 200_000
+# HydraDB 0.5.0 admission control rejects any query whose LIMIT exceeds 100_000
+# rows ("query_result_limit rejected by admission control"). Bulk preloads above
+# that limit made every HydraDB retrieval fail, so cap them for that backend.
+_HYDRADB_RESULT_LIMIT = 100_000
+_HYDRADB_PAGE_SIZE = 10_000
 _FAST_CTX: ContextVar[_RetrievalFastCache | None] = ContextVar("casegraph_retrieval_fast_cache", default=None)
 _HOOKS_INSTALLED = False
+
+
+def _is_admission_rejection(exc: Exception) -> bool:
+    """True for HydraDB admission-control refusals (row-count or cursor-buffer caps)."""
+    return "admission control" in str(exc)
 
 
 def _freeze_cache_key(val: Any) -> Any:
@@ -257,9 +267,22 @@ def _install_retrieval_hooks() -> None:
 class _CachedReadStore:
     """Read-through store proxy that caches graph reads and clears cleanly on any write."""
 
-    def __init__(self, inner: Any, fast_cache: _RetrievalFastCache | None = None) -> None:
+    def __init__(
+        self,
+        inner: Any,
+        fast_cache: _RetrievalFastCache | None = None,
+        *,
+        bulk_node_limit: int = _BULK_NODE_LIMIT,
+        bulk_edge_limit: int = _BULK_EDGE_LIMIT,
+        bulk_page_size: int | None = None,
+    ) -> None:
         self._inner = inner
         self._fast_cache = fast_cache
+        self._bulk_node_limit = bulk_node_limit
+        self._bulk_edge_limit = bulk_edge_limit
+        # Page size for bulk preloads (None = one query). HydraDB caps each response
+        # at 100k rows and a 64 MiB cursor buffer, so it preloads in keyset pages.
+        self._bulk_page_size = bulk_page_size
         self._nodes_by_id: dict[tuple[str, str, str], dict[str, Any] | None] = {}
         self._full_nodes: dict[tuple[str, str], tuple[list[dict[str, Any]], list[str]]] = {}
         self._full_node_field_index: dict[tuple[str, str, str], dict[str, list[int]]] = {}
@@ -286,6 +309,39 @@ class _CachedReadStore:
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
 
+    async def _paged_nodes(self, ns: str, label: str) -> list[dict[str, Any]]:
+        """Fetch up to the bulk limit, in keyset pages when the store caps response size."""
+        if not self._bulk_page_size:
+            return await self._inner.match_nodes(
+                ns, label, order_by="id", skip=0, limit=self._bulk_node_limit
+            )
+        rows: list[dict[str, Any]] = []
+        last: str | None = None
+        while len(rows) < self._bulk_node_limit:
+            page = await self._inner.match_nodes(
+                ns, label, order_by="id", skip=0, limit=self._bulk_page_size, id_gt=last
+            )
+            rows.extend(page)
+            if len(page) < self._bulk_page_size:
+                break
+            last = page[-1]["id"]
+        return rows
+
+    async def _paged_edges(self, ns: str, **kwargs: Any) -> list[dict[str, Any]]:
+        if not self._bulk_page_size:
+            return await self._inner.match_edges(
+                ns, order_by="id", skip=0, limit=self._bulk_edge_limit, **kwargs
+            )
+        rows: list[dict[str, Any]] = []
+        while len(rows) < self._bulk_edge_limit:
+            page = await self._inner.match_edges(
+                ns, order_by="id", skip=len(rows), limit=self._bulk_page_size, **kwargs
+            )
+            rows.extend(page)
+            if len(page) < self._bulk_page_size:
+                break
+        return rows
+
     async def _ensure_full_nodes(
         self, ns: str, label: str
     ) -> tuple[list[dict[str, Any]], list[str]] | None:
@@ -294,14 +350,16 @@ class _CachedReadStore:
             return full
         if (ns, label) in self._full_nodes_overflow:
             return None
-        all_rows = await self._inner.match_nodes(
-            ns,
-            label,
-            order_by="id",
-            skip=0,
-            limit=_BULK_NODE_LIMIT,
-        )
-        if len(all_rows) < _BULK_NODE_LIMIT:
+        try:
+            all_rows = await self._paged_nodes(ns, label)
+        except Exception as exc:
+            if not _is_admission_rejection(exc):
+                raise
+            # HydraDB refused the bulk preload (result/cursor size limits): fall back
+            # to the store's own paged queries for this label.
+            self._full_nodes_overflow.add((ns, label))
+            return None
+        if len(all_rows) < self._bulk_node_limit:
             ids_index = [row["id"] for row in all_rows]
             full = (all_rows, ids_index)
             self._full_nodes[(ns, label)] = full
@@ -528,17 +586,19 @@ class _CachedReadStore:
             bulk_key = (ns, from_label, to_label, type, current_only)
             ep_map = self._edges_by_endpoint.setdefault(scope, {})
             if bulk_key not in self._edge_bulk_complete and bulk_key not in self._edge_bulk_overflow:
-                all_edges = await self._inner.match_edges(
-                    ns,
-                    from_label=from_label,
-                    to_label=to_label,
-                    type=type,
-                    current_only=current_only,
-                    order_by="id",
-                    skip=0,
-                    limit=_BULK_EDGE_LIMIT,
-                )
-                if len(all_edges) < _BULK_EDGE_LIMIT:
+                try:
+                    all_edges = await self._paged_edges(
+                        ns,
+                        from_label=from_label,
+                        to_label=to_label,
+                        type=type,
+                        current_only=current_only,
+                    )
+                except Exception as exc:
+                    if not _is_admission_rejection(exc):
+                        raise
+                    all_edges = None
+                if all_edges is not None and len(all_edges) < self._bulk_edge_limit:
                     out_map = self._edges_by_endpoint.setdefault((*bulk_key, "from_in"), {})
                     in_map = self._edges_by_endpoint.setdefault((*bulk_key, "to_in"), {})
                     for row in all_edges:
@@ -736,7 +796,16 @@ class GraphGateway:
         _install_retrieval_hooks()
         raw_store = self._make_store()
         fast_cache = _RetrievalFastCache(None)
-        cached_store = _CachedReadStore(raw_store, fast_cache=fast_cache)
+        if self.config.backend == "hydradb":
+            cached_store = _CachedReadStore(
+                raw_store,
+                fast_cache=fast_cache,
+                bulk_node_limit=_BULK_NODE_LIMIT,
+                bulk_edge_limit=_BULK_EDGE_LIMIT,
+                bulk_page_size=_HYDRADB_PAGE_SIZE,
+            )
+        else:
+            cached_store = _CachedReadStore(raw_store, fast_cache=fast_cache)
         self._graph = SelfGraph(cached_store, **kwargs)
         fast_cache.graph = self._graph
         self._fast_cache = fast_cache

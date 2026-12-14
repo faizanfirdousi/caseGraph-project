@@ -10,6 +10,7 @@ are not CaseGraph document ids (Gate 0 §3.1).
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import sys
 import time
@@ -91,6 +92,7 @@ async def build_graph(
     source_map_out: str | None = None,
     buffer_mb: int | None = None,
     resume: bool = True,
+    concurrency: int = 1,
 ) -> dict[str, Any]:
     load_env()
     config = yaml.safe_load(Path(config_path).read_text())
@@ -128,40 +130,56 @@ async def build_graph(
         existing_sources = set(await gateway.list_source_ids()) if resume else set()
         mapped_versions = set(mapping.values())
         pending_total = len(docs)
-        for i, doc in enumerate(docs, 1):
+        todo = []
+        for doc in docs:
             version_id = version_id_for_body(doc.document_id, doc.body)
             if resume and version_id in existing_sources and version_id in mapped_versions:
                 skipped += 1
                 continue
-            body = normalize_body(doc.body)
-            result = await gateway.insert_text(
-                body,
-                source_id=version_id,
-                metadata={
-                    "publisher": doc.publisher,
-                    "published_at": doc.published_at,
-                    "title": doc.title,
-                    "url": doc.url,
-                    "document_id": doc.document_id,
-                },
-            )
-            mapping[result.source_version] = version_id
-            mapped_versions.add(version_id)
-            inserted += 1
-            if inserted % 25 == 0 or i == pending_total:
-                _atomic_write_json(out, mapping)
-                elapsed = time.monotonic() - start
-                rate = elapsed / inserted
-                remaining = pending_total - i
-                projected_rem = remaining * rate
-                projected_total = elapsed + projected_rem
-                print(
-                    f"  [{i}/{pending_total}] inserted={inserted} skipped={skipped} "
-                    f"elapsed={elapsed:.1f}s ({rate:.2f}s/doc) "
-                    f"projected_total={projected_total / 60:.1f}m (rem={projected_rem / 60:.1f}m)",
-                    file=sys.stderr,
-                    flush=True,
+            todo.append((doc, version_id))
+        pending_total = len(todo)
+        # Doc-level concurrency: LLM extraction dominates wall time (~13 s/doc serial);
+        # SelfGraph writes are idempotent upserts keyed by deterministic entity ids.
+        sem = asyncio.Semaphore(max(1, concurrency))
+        lock = asyncio.Lock()
+        done = 0
+
+        async def _one(doc: Any, version_id: str) -> None:
+            nonlocal inserted, done
+            async with sem:
+                body = normalize_body(doc.body)
+                result = await gateway.insert_text(
+                    body,
+                    source_id=version_id,
+                    metadata={
+                        "publisher": doc.publisher,
+                        "published_at": doc.published_at,
+                        "title": doc.title,
+                        "url": doc.url,
+                        "document_id": doc.document_id,
+                    },
                 )
+            async with lock:
+                mapping[result.source_version] = version_id
+                mapped_versions.add(version_id)
+                inserted += 1
+                done += 1
+                if inserted % 25 == 0 or done == pending_total:
+                    _atomic_write_json(out, mapping)
+                    elapsed = time.monotonic() - start
+                    rate = elapsed / inserted
+                    remaining = pending_total - done
+                    projected_rem = remaining * rate
+                    print(
+                        f"  [{done}/{pending_total}] inserted={inserted} skipped={skipped} "
+                        f"elapsed={elapsed:.1f}s ({rate:.2f}s/doc) "
+                        f"projected_total={(elapsed + projected_rem) / 60:.1f}m "
+                        f"(rem={projected_rem / 60:.1f}m)",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+
+        await asyncio.gather(*(_one(d, v) for d, v in todo))
 
         _atomic_write_json(out, mapping)
         source_check = await gateway.verify_sources(mapping, strict=True)
@@ -173,6 +191,10 @@ async def build_graph(
             "backend": gateway.backend,
             "graph": gateway.graph_description,
             "extraction": modes.extraction,
+            "extraction_model": (config.get("extraction") or {}).get("model")
+            if modes.extraction == "llm"
+            else None,
+            "built_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "documents": len(docs),
             "sources": len(mapping),
             "source_check_missing": len(source_check["missing"]),
@@ -200,6 +222,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--source-map", default=None)
     parser.add_argument("--buffer-mb", type=int, default=None)
     parser.add_argument("--no-resume", action="store_true")
+    parser.add_argument("--concurrency", type=int, default=1)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
 
@@ -218,6 +241,7 @@ def main(argv: list[str] | None = None) -> None:
             source_map_out=args.source_map,
             buffer_mb=args.buffer_mb,
             resume=not args.no_resume,
+            concurrency=args.concurrency,
         )
     )
     print(
