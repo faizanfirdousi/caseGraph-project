@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,8 @@ _PROVIDER_ENV_VARS: tuple[tuple[str, str], ...] = (
     ("openrouter/", "OPENROUTER_API_KEY"),
     ("gemini/", "GEMINI_API_KEY"),
     ("groq/", "GROQ_API_KEY"),
+    ("bedrock_mantle/", "BEDROCK_MANTLE_API_KEY"),
+    ("bedrock/", "AWS_BEARER_TOKEN_BEDROCK"),
 )
 
 
@@ -41,16 +44,68 @@ def load_env(env_path: str | Path = ".env") -> None:
 
 
 def provider_env_var(model: str = "") -> str:
-    """Return the API-key environment variable required for ``model``."""
+    """Return the primary API-key environment variable required for ``model``."""
     for prefix, env_var in _PROVIDER_ENV_VARS:
         if model.startswith(prefix):
             return env_var
     return "OPENAI_API_KEY"
 
 
+def _has_aws_iam_credentials() -> bool:
+    """Return True if standard AWS IAM credentials (keys, profile, or web identity) are configured."""
+    has_keys = bool(
+        os.environ.get("AWS_ACCESS_KEY_ID", "").strip()
+        and os.environ.get("AWS_SECRET_ACCESS_KEY", "").strip()
+    )
+    has_profile = bool(os.environ.get("AWS_PROFILE", "").strip())
+    has_web_id = bool(os.environ.get("AWS_WEB_IDENTITY_TOKEN_FILE", "").strip())
+    return has_keys or has_profile or has_web_id
+
+
+def _resolve_bedrock_credential(model: str) -> str:
+    """Return a Bedrock bearer token or 'aws-iam' if valid Bedrock auth is present, else ''."""
+    if model.startswith("bedrock_mantle/"):
+        token = (
+            os.environ.get("BEDROCK_MANTLE_API_KEY", "").strip()
+            or os.environ.get("AWS_BEARER_TOKEN_BEDROCK", "").strip()
+        )
+        if token:
+            return token
+        return "aws-iam" if _has_aws_iam_credentials() else ""
+    if model.startswith("bedrock/"):
+        token = os.environ.get("AWS_BEARER_TOKEN_BEDROCK", "").strip()
+        if not token:
+            # A Bedrock API key is valid for bedrock-runtime too; export it under the
+            # name litellm's bedrock provider reads.
+            token = os.environ.get("BEDROCK_MANTLE_API_KEY", "").strip()
+            if token:
+                os.environ["AWS_BEARER_TOKEN_BEDROCK"] = token
+        if token:
+            return token
+        return "aws-iam" if _has_aws_iam_credentials() else ""
+    return ""
+
+
+_AWS_BEDROCK_PREFIX_RE = re.compile(r"^(bedrock_mantle/|bedrock/)")
+
+
 def require_api_key(component: str, model: str = "") -> str:
-    """Return the required provider API key or raise loudly (no silent fallback)."""
+    """Return the required provider API key (or 'aws-iam' for AWS IAM auth) or raise loudly."""
     load_env()
+    if _AWS_BEDROCK_PREFIX_RE.match(model):
+        cred = _resolve_bedrock_credential(model)
+        if cred:
+            return cred
+        env_var = provider_env_var(model)
+        hint = (
+            f"{env_var}, AWS_BEARER_TOKEN_BEDROCK, or AWS IAM credentials"
+            if model.startswith("bedrock_mantle/")
+            else f"{env_var} or AWS IAM credentials (AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY / AWS_PROFILE)"
+        )
+        raise MissingCredentialsError(
+            f"{component} requires {hint} (set it in the environment or .env; "
+            "silent fallback to stub/hashing/regex is disabled)."
+        )
     env_var = provider_env_var(model)
     key = os.environ.get(env_var, "").strip()
     if not key:
@@ -71,13 +126,20 @@ _PROVIDER_DEFAULTS: tuple[tuple[str, str], ...] = (
     ("GEMINI_API_KEY", "gemini/gemini-3.5-flash-lite"),
     ("OPENROUTER_API_KEY", "openrouter/openai/gpt-4o-mini"),
     ("GROQ_API_KEY", "groq/openai/gpt-oss-120b"),
+    ("BEDROCK_MANTLE_API_KEY", "bedrock_mantle/qwen.qwen3-next-80b-a3b-instruct"),
+    ("AWS_BEARER_TOKEN_BEDROCK", "bedrock/amazon.nova-lite-v1:0"),
 )
 
 
 def has_any_api_key() -> bool:
-    """Return True if any supported LLM provider API key is present after load_env()."""
+    """Return True if any supported LLM provider API key or AWS IAM credential is present."""
     load_env()
-    return any(bool(os.environ.get(env_var, "").strip()) for env_var, _ in _PROVIDER_DEFAULTS)
+    if any(bool(os.environ.get(env_var, "").strip()) for env_var, _ in _PROVIDER_DEFAULTS):
+        return True
+    return bool(
+        os.environ.get("AWS_ACCESS_KEY_ID", "").strip()
+        and os.environ.get("AWS_SECRET_ACCESS_KEY", "").strip()
+    )
 
 
 def resolve_default_model() -> str:
@@ -90,9 +152,20 @@ def resolve_default_model() -> str:
     for env_var, model in _PROVIDER_DEFAULTS:
         if os.environ.get(env_var, "").strip() and (env_file_vals.get(env_var) or "").strip():
             return model
+    if (
+        os.environ.get("AWS_ACCESS_KEY_ID", "").strip()
+        and os.environ.get("AWS_SECRET_ACCESS_KEY", "").strip()
+        and (env_file_vals.get("AWS_ACCESS_KEY_ID") or "").strip()
+    ):
+        return "bedrock/amazon.nova-lite-v1:0"
     for env_var, model in _PROVIDER_DEFAULTS:
         if os.environ.get(env_var, "").strip():
             return model
+    if (
+        os.environ.get("AWS_ACCESS_KEY_ID", "").strip()
+        and os.environ.get("AWS_SECRET_ACCESS_KEY", "").strip()
+    ):
+        return "bedrock/amazon.nova-lite-v1:0"
     return "gpt-4o-mini"
 
 

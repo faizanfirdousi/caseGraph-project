@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from typing import Any
 
 from casegraph.config import require_api_key
@@ -63,7 +63,11 @@ def _product_llm_answer(answerer: Answerer, question: str, packed: Any) -> Answe
         )
 
     require_api_key(f"Answerer (mode=llm, model={answerer.model})", model=answerer.model)
-    extra = {"drop_params": True} if answerer.model.startswith("gemini/") else {}
+    extra = (
+        {"drop_params": True}
+        if answerer.model.startswith(("gemini/", "bedrock/", "bedrock_mantle/"))
+        else {}
+    )
     resp = litellm.completion(
         model=answerer.model,
         messages=[
@@ -112,6 +116,125 @@ def _product_llm_answer(answerer: Answerer, question: str, packed: Any) -> Answe
     payload["claims"] = [asdict(c) for c in ans.claims]
     answerer.cache.set(key, payload, model=answerer.model)
     return ans
+
+
+MAX_GRAPH_FACTS = 8
+
+
+class _CapturingGateway:
+    """Proxy that records the last SelfGraph ``retrieve`` result.
+
+    The frozen benchmark ``GraphRetriever`` keeps only passage evidence. The product
+    also needs the relation records from the same HydraDB/SelfGraph call so each answer
+    can show the graph path it used, without issuing a second traversal.
+    """
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self.last_result: Any = None
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    async def retrieve(self, *args: Any, **kwargs: Any) -> Any:
+        self.last_result = await self._inner.retrieve(*args, **kwargs)
+        return self.last_result
+
+
+def _get(obj: Any, name: str, default: Any = None) -> Any:
+    if isinstance(obj, dict):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+async def collect_graph_path(
+    gateway: Any,
+    result: Any,
+    *,
+    records: list[PassageRecord],
+    limit: int = MAX_GRAPH_FACTS,
+) -> list[dict[str, Any]]:
+    """Turn the relation records of a SelfGraph retrieval into an evidence-backed path.
+
+    Each fact carries its source evidence (document, publisher, date, quote) resolved
+    through ``relations.evidence``; facts whose evidence cannot be mapped to a document
+    visible at this snapshot are dropped, so the path never cites unseen sources.
+    """
+    if result is None:
+        return []
+    by_version = {r.version_id: r for r in records}
+    subgraph = _get(result, "subgraph")
+    names: dict[str, str] = {}
+    types: dict[str, str] = {}
+    for ent in _get(subgraph, "entities", None) or []:
+        names[_get(ent, "id")] = _get(ent, "name")
+        types[_get(ent, "id")] = _get(ent, "type")
+    rel_by_id = {_get(r, "id"): r for r in (_get(subgraph, "relations", None) or [])}
+
+    out: list[dict[str, Any]] = []
+    seen_text: set[str] = set()
+    for ev in _get(result, "evidence", None) or []:
+        if _get(ev, "kind") != "relation":
+            continue
+        rid = _get(ev, "id")
+        text = str(_get(ev, "text") or "").strip()
+        if not rid or text in seen_text:
+            continue
+        try:
+            evidence = await gateway.relation_evidence(rid)
+        except Exception:  # noqa: BLE001 - a missing evidence record must not fail Ask
+            evidence = []
+        # SelfGraph returns a paginated Page(items=[Evidence...], next_cursor=...).
+        evidence = _get(evidence, "items", evidence)
+        sources: list[dict[str, Any]] = []
+        for e in evidence or []:
+            rec = by_version.get(str(_get(e, "source_id") or ""))
+            if rec is None:
+                continue
+            sources.append(
+                {
+                    "document_id": rec.document_id,
+                    "version_id": rec.version_id,
+                    "publisher": rec.publisher,
+                    "published_at": rec.published_at,
+                    "quote": _get(e, "quote"),
+                }
+            )
+        if not sources:
+            continue
+        seen_text.add(text)
+        rel = rel_by_id.get(rid)
+        frm = _get(rel, "from_entity") if rel is not None else None
+        to = _get(rel, "to_entity") if rel is not None else None
+        out.append(
+            {
+                "relation_id": rid,
+                "text": text,
+                "from": {"id": frm, "name": names.get(frm), "type": types.get(frm)},
+                "type": _get(rel, "type") if rel is not None else None,
+                "to": {"id": to, "name": names.get(to), "type": types.get(to)},
+                "event_time": str(_get(rel, "event_time")) if rel is not None and _get(rel, "event_time") else None,
+                "sources": sources[:3],
+            }
+        )
+        if len(out) >= limit:
+            break
+    return out
+
+
+def graph_facts_block(path: list[dict[str, Any]]) -> str:
+    """Render graph facts for the prompt; they guide reasoning but are never citable."""
+    if not path:
+        return ""
+    header = (
+        "GRAPH FACTS (entity relations from the case graph; use them to connect passages, "
+        "but cite only verbatim passage quotes):"
+    )
+    lines = [header]
+    for f in path:
+        src = f["sources"][0]
+        lines.append(f"- {f['text']} (source: {src.get('publisher')}, {src.get('published_at')})")
+    return "\n".join(lines)
 
 
 def load_incident_records(store: EvidenceStore, *, known_at: str | None = None) -> list[PassageRecord]:
@@ -193,11 +316,13 @@ async def ask_incident(
         }
 
     bm25 = BM25Retriever(records)
+    capturing: _CapturingGateway | None = None
     if gateway is not None:
+        capturing = _CapturingGateway(gateway)
         doc_to_ver = {r.document_id: r.version_id for r in records}
         # SelfGraph source_id == version_id for incident docs
         source_map = {v: v for v in doc_to_ver.values()}
-        graph_ret = GraphRetriever(gateway, records, source_map=source_map, depth=bfs_depth)
+        graph_ret = GraphRetriever(capturing, records, source_map=source_map, depth=bfs_depth)
         retriever: Any = FusionRetriever("D+BM25", [bm25, graph_ret], k=60, key=by_document)
     else:
         retriever = bm25
@@ -213,6 +338,12 @@ async def ask_incident(
         origin_by_document=origin_map,
         max_documents=max_documents,
     )
+    graph_path: list[dict[str, Any]] = []
+    if capturing is not None:
+        graph_path = await collect_graph_path(capturing, capturing.last_result, records=records)
+    facts_block = graph_facts_block(graph_path)
+    if facts_block:
+        packed = replace(packed, context_text=f"{packed.context_text}\n\n{facts_block}")
 
     use_product_prompt = answerer.mode == "llm" and getattr(answerer, "_completion_fn", None) is None
     effective_model = answerer.model if answerer.mode == "llm" else "stub"
@@ -314,6 +445,19 @@ async def ask_incident(
             }
         )
 
+    body_cache: dict[str, str] = {}
+    for fact in graph_path:
+        for src in fact["sources"]:
+            vid = src.get("version_id")
+            if vid and vid not in body_cache:
+                row = store.execute(
+                    "SELECT body FROM document_versions WHERE version_id = ?", (vid,)
+                ).fetchone()
+                body_cache[vid] = str(row["body"]) if row is not None else ""
+            span = locate_quote_span(body_cache.get(vid, ""), src.get("quote") or "") if vid else None
+            src["char_start"] = span[0] if span else None
+            src["char_end"] = span[1] if span else None
+
     cited_docs = [c.document_id for c in verified.ok_claims] or list(dict.fromkeys(packed.document_ids))
     indep = summarize_independence(store, cited_docs)
 
@@ -358,7 +502,7 @@ async def ask_incident(
             {"text": rc.text, "document_id": rc.document_id, "quote": rc.quote, "reason": reason}
             for rc, reason in verified.rejected
         ],
-        "graph_path": answer.graph_path or [p.header for p in packed.passages[:3]],
+        "graph_path": graph_path,
         "independence": asdict(indep),
         "unknowns": unknowns_out,
         "broken_chain": broken_chain,

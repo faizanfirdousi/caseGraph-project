@@ -163,7 +163,16 @@ class WorkspaceHandle:
         return self.meta.notice
 
 
-def _row_to_meta(row: sqlite3.Row) -> WorkspaceMeta:
+def _relocate(stored: Path, root: Path | None) -> Path:
+    """Registry rows store absolute paths; resolve them under ``root`` when the data
+    directory has moved (e.g. copied into a container image)."""
+    if root is None or stored.exists():
+        return stored
+    candidate = root / stored.name
+    return candidate if candidate.exists() else stored
+
+
+def _row_to_meta(row: sqlite3.Row, root: Path | None = None) -> WorkspaceMeta:
     return WorkspaceMeta(
         workspace_id=row["workspace_id"],
         slug=row["slug"],
@@ -171,7 +180,7 @@ def _row_to_meta(row: sqlite3.Row) -> WorkspaceMeta:
         description=row["description"],
         profile=row["profile"],
         status=row["status"],
-        storage_dir=Path(row["storage_dir"]),
+        storage_dir=_relocate(Path(row["storage_dir"]), root),
         db_filename=row["db_filename"],
         graph_filename=row["graph_filename"],
         fictional=bool(row["fictional"]),
@@ -253,7 +262,7 @@ class WorkspaceManager:
                     "SELECT * FROM workspaces WHERE status = 'active' "
                     "ORDER BY is_default DESC, created_at ASC"
                 ).fetchall()
-        return [_row_to_meta(r) for r in rows]
+        return [_row_to_meta(r, self.workspaces_root) for r in rows]
 
     def get_metadata(self, workspace_id: str) -> WorkspaceMeta:
         validate_workspace_id(workspace_id)
@@ -263,7 +272,7 @@ class WorkspaceManager:
             ).fetchone()
         if not row or row["status"] == "deleted":
             raise WorkspaceNotFoundError(f"Workspace not found: {workspace_id}")
-        return _row_to_meta(row)
+        return _row_to_meta(row, self.workspaces_root)
 
     def get_by_slug(self, slug: str) -> WorkspaceMeta:
         validate_slug(slug)
@@ -273,7 +282,7 @@ class WorkspaceManager:
             ).fetchone()
         if not row:
             raise WorkspaceNotFoundError(f"Workspace slug not found: {slug}")
-        return _row_to_meta(row)
+        return _row_to_meta(row, self.workspaces_root)
 
     def default_workspace_id(self) -> str:
         with self._reg_lock:
@@ -509,6 +518,19 @@ class WorkspaceManager:
             )
         )
         await gw.__aenter__()
+        if self.backend == "hydradb":
+            # L1 (SQLite) is the source of truth; restore any committed versions the
+            # HydraDB namespace lacks (first move off Kuzu, or a lost/replaced volume).
+            from casegraph.workspaces.reindex import ensure_graph_populated
+
+            try:
+                summary = await ensure_graph_populated(store, gw)
+            except Exception:
+                await gw.__aexit__(None, None, None)
+                store.close()
+                raise
+            if summary is not None:
+                log.info("reindexed workspace %s into HydraDB: %s", meta.workspace_id, summary)
         answerer = self.answerer_factory(meta.storage_dir)
         return WorkspaceHandle(meta=meta, store=store, gateway=gw, answerer=answerer)
 
