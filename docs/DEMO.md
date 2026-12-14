@@ -4,7 +4,7 @@ Live: **https://13-203-196-213.sslip.io** (AWS EC2 ap-south-1 · HydraDB 0.5.0 �
 read-only public mode). Case: **"serbia blast"** — five real news articles (BBC, CBS, Guardian,
 Al Jazeera) about the Prva Iskra explosives-factory blast, ingested in five batches.
 
-Every answer below was checked against the live site on 15 Dec 2026, 02:30 IST.
+Every answer below was checked against the live site on 15 Dec 2026, 04:55 IST.
 
 ## 0. The pitch (15 s)
 
@@ -27,12 +27,18 @@ Point at:
 
 ## 2. Sources that disagree (40 s)
 
-Ask: **"How many people died in the blast, and do the sources agree?"**
+Ask: **"How many people died in the blast?"**
 
-Expect: `partially_supported` — BBC/CBS report at least 14; Guardian/Al Jazeera report 13; the toll rose over time.
+Expect: `supported` — "at least 14 … authorities confirming 13 deaths initially and reporting an
+additional body found on Sunday, bringing the total to 14"; 3 verified quotes from different outlets;
+the toll rose over time (11 → 13 → 14).
 
-Point at: 4 verified quotes, each from a different outlet; the **Contradictions** tab lists the
-discrepancies the ingest pipeline found automatically (deaths/injured/evacuated counts, event time).
+Point at: the **Contradictions** tab lists the discrepancies the ingest pipeline found automatically
+(deaths/injured/evacuated counts, event time).
+
+Honest wart worth saying out loud: asking *"…and do the sources agree?"* makes the answerability gate
+abstain — the question words *agree* / *died* read as ungrounded terms. Ask the plain counting
+question instead.
 
 ## 3. What was known when (40 s)
 
