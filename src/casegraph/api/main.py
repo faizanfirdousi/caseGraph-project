@@ -14,10 +14,11 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, HTMLResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.datastructures import UploadFile
+from starlette.routing import Match
 
 from casegraph.config import has_any_api_key, load_env, resolve_default_model
 from casegraph.graph.gateway import GatewayConfig, GraphGateway
@@ -87,6 +88,35 @@ STATIC_DIR = Path(__file__).resolve().parents[3] / "app" / "static"
 DEFAULT_MANIFEST = Path(os.environ.get("CASEGRAPH_MANIFEST", "data/incident/manifest.json"))
 DEFAULT_SEED_FILE = Path(os.environ.get("CASEGRAPH_SEED_EXTRACTIONS", "data/incident/seed_extractions.json"))
 DEFAULT_WORKSPACE = Path(os.environ.get("CASEGRAPH_WORKSPACE_DIR", "data/workspace_fictional"))
+
+# --- Public (read-only, rate-limited) mode ----------------------------------
+
+STATE_CHANGING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+# State-changing POST endpoints that remain enabled in public mode (read-only asks).
+PUBLIC_MODE_POST_ALLOW = frozenset({"/ask", "/workspaces/{workspace_id}/ask"})
+
+
+def public_mode_enabled() -> bool:
+    """Return True only when CASEGRAPH_PUBLIC_MODE is explicitly truthy."""
+    return os.environ.get("CASEGRAPH_PUBLIC_MODE", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _matched_route_path(app: FastAPI, scope: Any) -> str | None:
+    """Path template of the route matching ``scope`` (routing runs after http middleware)."""
+    for route in app.routes:
+        matcher = getattr(route, "matches", None)
+        if matcher is None:
+            continue
+        match, _child = matcher(scope)
+        if match is Match.FULL:
+            return getattr(route, "path", None)
+    return None
 
 
 class AskRequest(BaseModel):
@@ -559,6 +589,8 @@ def create_app(
     url_resolver: ResolverFn | None = None,
     url_transport: Any | None = None,
     fetch_rate_limit: int = 10,
+    public_mode: bool | None = None,
+    ask_rate_limit: int = 30,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -600,6 +632,27 @@ def create_app(
 
     app = FastAPI(title="CaseGraph Workspace API", version="0.2.0", lifespan=lifespan)
     fetch_limiter = SlidingWindowRateLimiter(max_requests=fetch_rate_limit, window_seconds=60.0)
+    ask_limiter = SlidingWindowRateLimiter(max_requests=ask_rate_limit, window_seconds=60.0)
+    public = public_mode_enabled() if public_mode is None else bool(public_mode)
+
+    if public:
+        @app.middleware("http")
+        async def public_mode_middleware(request: Request, call_next: Any) -> Any:
+            # Read-only public server: reject every state-changing route except the
+            # allow-listed read-only asks. Routing has not run yet, so match manually.
+            if request.method in STATE_CHANGING_METHODS:
+                template = _matched_route_path(app, request.scope)
+                if template not in PUBLIC_MODE_POST_ALLOW:
+                    return JSONResponse(
+                        status_code=403,
+                        content={
+                            "detail": (
+                                "This server is read-only (CASEGRAPH_PUBLIC_MODE): "
+                                "state-changing routes are disabled."
+                            )
+                        },
+                    )
+            return await call_next(request)
 
     @app.middleware("http")
     async def security_headers_middleware(request: Request, call_next: Any) -> Any:
@@ -761,9 +814,16 @@ def create_app(
 
     # --- Workspace-scoped Reasoning Helpers ---
 
-    async def _do_ask(workspace_id: str, req: AskRequest) -> dict[str, Any]:
+    async def _do_ask(
+        workspace_id: str, req: AskRequest, request: Request | None = None
+    ) -> dict[str, Any]:
         if not req.question.strip():
             raise HTTPException(status_code=400, detail="question must not be empty")
+        if public and request is not None:
+            try:
+                ask_limiter.check_and_record(client_ip_for_rate_limit(request))
+            except RateLimitExceededError as exc:
+                raise HTTPException(status_code=429, detail=str(exc)) from exc
         mgr = _mgr()
         try:
             async with mgr.lease(workspace_id) as ws:
@@ -1124,8 +1184,8 @@ def create_app(
     # --- Prefixed Workspace Routes ---
 
     @app.post("/workspaces/{workspace_id}/ask")
-    async def ws_ask(workspace_id: str, req: AskRequest) -> dict[str, Any]:
-        return await _do_ask(workspace_id, req)
+    async def ws_ask(workspace_id: str, req: AskRequest, request: Request) -> dict[str, Any]:
+        return await _do_ask(workspace_id, req, request)
 
     @app.get("/workspaces/{workspace_id}/snapshots")
     async def ws_snapshots(workspace_id: str) -> dict[str, Any]:
@@ -1287,8 +1347,8 @@ def create_app(
     # --- Legacy Unprefixed Aliases (default workspace) ---
 
     @app.post("/ask")
-    async def ask(req: AskRequest) -> dict[str, Any]:
-        return await _do_ask(_mgr().default_workspace_id(), req)
+    async def ask(req: AskRequest, request: Request) -> dict[str, Any]:
+        return await _do_ask(_mgr().default_workspace_id(), req, request)
 
     @app.get("/snapshots")
     async def snapshots() -> dict[str, Any]:
