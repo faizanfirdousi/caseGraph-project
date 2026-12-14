@@ -41,6 +41,26 @@ Sources (read-only; do not edit):
   (`SELECT run_id FROM eval_runs WHERE split='test' AND config_hash=?`). `LEDGER.md` is a human-readable
   mirror appended after a run; it is not consulted by the gate.
 
+### When the `eval_runs` row is written, and the rerun policy
+
+`runner.run()` computes every (query, system) row, writes `report.md` + `results.jsonl`, and **only
+then** calls `_persist_sqlite`, which runs `INSERT OR REPLACE INTO eval_runs(...)`. Two consequences:
+
+- The `eval_runs` row is written **at the end** of a run, after all rows are computed.
+- A run that **dies midway** (rate-limit error, crash, SIGINT) writes **no** `eval_runs` row. Its
+  scratch `results.jsonl` may be partial, but the DB shows no completed run for that `config_hash`.
+- A failed run therefore **cannot block its own rerun** — check 5 is `... WHERE split='test' AND
+  config_hash=?`; no row, no block. Dev runs never collide either (the check is scoped to `split='test'`).
+
+**Rerun policy (proposed; verified against `gates.py` without editing it).** Rerun only the system(s)
+that failed, against the **same LLM cache**, and pass `--rerun-reason '<why>'`. That flag is the only
+override `gates.py` accepts: if a row already exists for `split='test' AND config_hash`, the gate raises
+`FreezeGateError` unless `rerun_reason.strip()` is non-empty. The reason is recorded in
+`run_record.json` and must name the failed system and the cause (e.g.
+`--rerun-reason 'D only: rate-limit 429 killed the D pass mid-run; reran D against the same cache'`).
+Caveat: a *completed* run appends to the tracked `benchmark/LEDGER.md`, so the tree is dirty afterwards
+— commit or stash that row before the next gate check.
+
 ---
 
 ## 2. Why this matters for a moving branch
@@ -50,7 +70,8 @@ product work), `HEAD` is no longer `freeze-v1`, so the gate refuses to run. The 
 editing the tag on a moving branch — it is to run the test split from a **detached worktree pinned at
 `freeze-v1`**, so the frozen commit is checked out and clean while `main` keeps moving.
 
-`data/` is git-ignored, so a fresh worktree has no corpus/graph. Link (or copy) the heavy data in.
+`data/` is git-ignored, so a fresh worktree has no corpus/graph. **Copy** the heavy data in —
+never symlink it (see §3 for why).
 
 ---
 
@@ -66,11 +87,17 @@ git tag --points-at freeze-v1
 # 1. Create a temporary worktree pinned at the tag (detached HEAD).
 git worktree add --detach /home/faizan/casegraph_freeze freeze-v1
 
-# 2. Provide the data the config expects (paths are relative to the worktree cwd).
-#    Symlink the ignored data dirs so the canonical SQLite/LLM cache is shared
-#    (the gate's eval_runs lookup and the run persistence must hit the real store).
-ln -s /home/faizan/projects/caseGraph/data     /home/faizan/casegraph_freeze/data
-ln -s /home/faizan/projects/caseGraph/results  /home/faizan/casegraph_freeze/results
+# 2. COPY the data the config expects (paths are relative to the worktree cwd).
+#    data/ is git-ignored, so the worktree starts with none of it. Never symlink:
+#    Kuzu holds a single-process file lock, and the first run migrates the SQLite
+#    in place -- both must happen on private copies, not on the live repo files.
+FREEZE=/home/faizan/casegraph_freeze
+SRC=/home/faizan/projects/caseGraph
+mkdir -p "$FREEZE/data/graphs" "$FREEZE/data/sqlite" "$FREEZE/data/cache" "$FREEZE/results"
+cp "$SRC/data/sqlite/casegraph.sqlite" "$FREEZE/data/sqlite/casegraph.sqlite"
+cp "$SRC/data/graphs/dev.kuzu"         "$FREEZE/data/graphs/dev.kuzu"
+cp "$SRC/data/graphs/source_map.json"  "$FREEZE/data/graphs/source_map.json"
+cp -r "$SRC/data/cache/llm"            "$FREEZE/data/cache/llm"
 
 # 3. Verify the gate preconditions hold *inside the worktree*.
 cd /home/faizan/casegraph_freeze
@@ -82,7 +109,13 @@ python -c "from casegraph.evaluation.runner import config_hash; print(config_has
 PYTHONPATH=src .venv/bin/python -m casegraph.evaluation.runner \
     --split test --systems A,B,C,D,E,F
 
-# 5. Tear down the worktree when finished.
+# 5. Archive the run output and the (post-run) LLM cache OUTSIDE the repo first.
+ARCHIVE=/home/faizan/casegraph_freeze_archive/$(date -u +%Y%m%dT%H%M%SZ)
+mkdir -p "$ARCHIVE"
+cp -r "$FREEZE/results/."      "$ARCHIVE/results/"
+cp -r "$FREEZE/data/cache/llm" "$ARCHIVE/llm-cache/"
+
+# 6. Tear down the worktree when finished.
 cd /home/faizan/projects/caseGraph
 git worktree remove /home/faizan/casegraph_freeze
 git worktree prune
@@ -108,6 +141,41 @@ on `main` will **not** receive the test row. Two options:
   the gate checks cleanliness *before* the run, so this is safe.)
 
 Either way, the test row must end up in the single canonical `benchmark/LEDGER.md` on `main`.
+
+### Copies, never symlinks
+
+The freeze worktree takes **copies** of the four data artefacts the run touches:
+
+| Artefact | Why a copy, not a symlink |
+| --- | --- |
+| `data/sqlite/casegraph.sqlite` | The first run migrates it in place; a copy keeps the live corpus DB at the schema `main` knows. The gate's `eval_runs` lookup and the run persistence write into the *copy*. |
+| `data/graphs/dev.kuzu` | Kuzu is single-process and its directory carries a file lock. A symlink would make the test run contend with any process on the canonical repo. |
+| `data/graphs/source_map.json` | Pinned to the exact graph bytes the run used; keeps the run reproducible. |
+| `data/cache/llm` | Freezes the cache the run reads; archive it (step 5) so the run's cost/latency can be reproduced from cache later. |
+
+> **Which graph file?** The config's `store.kuzu_path` is `data/graphs/dev.kuzu` — the 609-doc
+> benchmark graph this repo actually builds and grades against. (The Stage-1 task text called it
+> `bench_llm.kuzu`; no such file exists here.) **Copy whatever `eval.yaml` references**, not a name
+> from memory. `source_map.json` sits next to the graph it maps.
+
+> **Never point the dev server (or any workspace code) at `data/sqlite/casegraph.sqlite`.**
+> Workspaces use their own DBs under `CASEGRAPH_WORKSPACE_DIR` (e.g. `data/workspace_*/`). The corpus
+> DB is the benchmark L1 store: opening it from the API process can migrate it, take a write lock, or
+> leave a `*.pre_v*.bak`. Only the benchmark runner opens it, and only from a copy.
+
+### A `schema_version` higher than the code knows must not raise or downgrade
+
+`apply_migrations` ([migrations.py](../src/casegraph/storage/migrations.py)) never compares the DB's
+applied set against a code-side "known max". It computes `pending` = migration files whose version is
+**not** already in `schema_version`, and returns `[]` when nothing is pending. So if `main` later adds
+a migration (the alias tables, the `slot` column) and that DB is opened by the frozen `freeze-v1` code
+— which only ships migrations 1–4 — there is simply nothing pending for the frozen code: no script
+runs, no exception, and the applied set is never rewritten downward.
+
+Pinned by `tests/test_migrations.py::test_higher_known_schema_version_does_not_raise_or_downgrade`:
+opening an `EvidenceStore` whose DB reports a `schema_version` above every shipped migration neither
+raises nor downgrades, even when the DB already holds benchmark rows (so the backup guard *would* fire
+if anything were pending). The test also asserts no `*.pre_v*.bak` is written.
 
 ---
 

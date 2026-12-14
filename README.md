@@ -69,6 +69,50 @@ CASEGRAPH_BACKEND=kuzu CASEGRAPH_INGEST_ENABLED=true .venv/bin/uvicorn casegraph
 5. Mark a discrepancy `confirmed` or `dismissed` and verify it persists after restarting the server.
 6. Click **Export ZIP** to download the case archive (`evidence.sqlite` + `export.json`).
 
+## Working on one branch (freeze & verify)
+
+Product and benchmark work share a single branch, `main`. The pre-merge baselines are preserved as
+tags — `pre-merge-main` and `pre-merge-product` — and are the only backup of those states.
+
+* **`make verify`** runs the whole safety net in one shot: `lint` → `test` → `check-frozen`
+  (the freeze tripwire). Use it before every commit.
+* **`make check-frozen`** (`scripts/check_frozen.sh`) diffs the FROZEN reasoning/retrieval paths
+  (`reasoning/answer.py`, `reasoning/verify.py`, `reasoning/answerability.py`, `retrieval/`) against
+  the `freeze-v1` tag (falling back to `pre-merge-main` before the tag exists) and pins the answer
+  prompt hash (`13f2895cdc2058fc`). Intentional benchmark changes must be re-frozen under a new tag.
+* **Public mode.** Set `CASEGRAPH_PUBLIC_MODE=true` for the deployed demo: every state-changing route
+  (`POST`/`PUT`/`PATCH`/`DELETE`) returns `403` except `/ask` and `/workspaces/{id}/ask`, which stay
+  live and are rate-limited (`ask_rate_limit`, default 30/min). `tests/test_public_mode.py` enumerates
+  the routes programmatically so a newly added write route cannot silently slip through.
+* **Held-out test runs** are refused unless the tree is clean, `freeze-v1` points at `HEAD`,
+  `PROTOCOL.md` predates the tag, and no `split='test'` run exists yet for the current config hash
+  (`9419df847ac1acf2`). The full procedure — including running from a detached worktree and copying
+  (never symlinking) the corpus DB, graph, source map, and LLM cache — is in
+  [`docs/FREEZE_PROCEDURE.md`](docs/FREEZE_PROCEDURE.md).
+* **Rerun policy.** The `eval_runs` row is written at the *end* of a run, so a run that dies midway
+  writes no row and cannot block its own rerun. If a row *does* exist, rerun only the failed system(s)
+  against the same LLM cache and pass `--rerun-reason '<why>'` (the only override the gate accepts).
+
+## Results
+
+_Skeleton — filled in after the frozen `freeze-v1` test run. Until then, numbers under `results/`
+are dev scratch runs marked **NOT RESULTS**._
+
+The published table is the frozen run under [`benchmark/results/<run_id>/`](benchmark/results/):
+`report.md` (overall macro-average, per-type breakdown, paired-bootstrap comparisons, latency/cost),
+`run_record.json` (config hash, git SHA, component modes), and `results.jsonl` (one row per
+question × system). Reproduce it from a clean checkout against cached LLM responses with
+`make eval SPLIT=test` (see [`docs/FREEZE_PROCEDURE.md`](docs/FREEZE_PROCEDURE.md)).
+
+| System | Acc | Recall@5 | Prec@5 | MRR | Cit.Prec |
+| --- | --- | --- | --- | --- | --- |
+| A — BM25 | — | — | — | — | — |
+| B — Vector | — | — | — | — | — |
+| C — Vector + metadata | — | — | — | — | — |
+| D — Graph | — | — | — | — | — |
+| E — Hybrid A+B (RRF) | — | — | — | — | — |
+| F — Hybrid B+D (RRF) | — | — | — | — | — |
+
 ## Spec
 
 See `CaseGraph Architecture and Project Specification.md`.
