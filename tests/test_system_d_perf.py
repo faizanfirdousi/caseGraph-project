@@ -213,6 +213,35 @@ async def test_read_cache_hits_on_repeat_queries_and_invalidates_on_write(tmp_pa
 
 
 @pytest.mark.asyncio
+async def test_seed_scan_memos_populate_and_preserve_candidates(tmp_path) -> None:
+    """The seed-scan page memo and term-count memo are exercised and lossless."""
+    cfg = GatewayConfig(
+        backend="kuzu",
+        kuzu_path=str(tmp_path / "memo.kuzu"),
+        namespace="memo",
+        kuzu_buffer_mb=64,
+    )
+    records = _make_records(DOCS)
+    async with GraphGateway(cfg) as gw:
+        for _did, vid, text, facts in DOCS:
+            await gw.insert_text(text, source_id=vid, metadata={"publisher": "Wire"}, facts=facts)
+        ret = GraphRetriever(gw, records, source_map={vid: vid for _d, vid, _t, _f in DOCS}, depth=2)
+        query = "Who leads Acme Corp and which company partnered with Beta Labs?"
+
+        first = await ret.retrieve(RetrievalRequest(query_id="m1", query=query))
+        fc = gw._fast_cache
+        assert fc is not None
+        # Both new memos must be populated by a real seed scan, otherwise this
+        # test would pass vacuously without covering the added code paths.
+        assert len(fc.list_entities_cache) > 0, "entity-page memo was not exercised"
+        assert len(fc.term_counts_cache) > 0, "term-count memo was not exercised"
+
+        second = await ret.retrieve(RetrievalRequest(query_id="m2", query=query))
+        key = lambda c: (c.document_id, c.passage_id, round(c.score, 12))
+        assert [key(c) for c in second] == [key(c) for c in first]
+
+
+@pytest.mark.asyncio
 async def test_gateway_caches_are_isolated_across_instances(tmp_path) -> None:
     cfg_a = GatewayConfig(
         backend="kuzu",

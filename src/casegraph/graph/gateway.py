@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Literal, Self
 
 # selfgraph is imported only here (and in scripts/gate0_probe.py for platform probes).
+import selfgraph._ops as _sg_ops
 import selfgraph.retrieval as _sg_retrieval
 from selfgraph import HydraDBStore, KuzuStore, SelfGraph, SyncSelfGraph
 from selfgraph.ids import entity_id as sg_entity_id
@@ -108,11 +109,18 @@ class _RetrievalFastCache:
         self.code_words_cache: dict[str, str] = {}
         self.entity_doc_cache: dict[tuple[str, str], tuple[str, list[str]]] = {}
         self.chunk_texts_cache: dict[str, dict[str, list[tuple[str, str, str]]]] = {}
+        # Per-document stem→count memo. Keyed by id(doc); the tuple keeps the doc
+        # list alive so the id stays valid for the cache's lifetime.
+        self.term_counts_cache: dict[int, tuple[dict[str, int], list[str]]] = {}
+        # Decoded entity-page memo (seed scan re-pages every entity each query).
+        self.list_entities_cache: dict[tuple[Any, ...], list[Any]] = {}
 
     def invalidate(self) -> None:
         self.generation += 1
         self.entity_doc_cache.clear()
         self.chunk_texts_cache.clear()
+        self.term_counts_cache.clear()
+        self.list_entities_cache.clear()
 
 
 def _install_retrieval_hooks() -> None:
@@ -125,6 +133,8 @@ def _install_retrieval_hooks() -> None:
     orig_code_words = _sg_retrieval._code_words
     orig_entity_doc = _sg_retrieval._entity_doc
     orig_chunk_texts = _sg_retrieval._chunk_texts
+    orig_term_counts = _sg_retrieval._term_counts
+    orig_list_entities = _sg_ops.list_entities
 
     def _fast_stem(token: str) -> str:
         ctx = _FAST_CTX.get()
@@ -186,11 +196,61 @@ def _install_retrieval_hooks() -> None:
                 ns_cache[sv] = fetched.get(sv, [])
         return {sv: ns_cache[sv] for sv in versions if sv in ns_cache}
 
+    def _fast_term_counts(query: set[str], doc: list[str]) -> dict[str, int]:
+        ctx = _FAST_CTX.get()
+        if ctx is None:
+            return orig_term_counts(query, doc)
+        cached = ctx.term_counts_cache.get(id(doc))
+        if cached is None or cached[1] is not doc:
+            counts: dict[str, int] = {}
+            for token in doc:
+                s = _fast_stem(token)
+                counts[s] = counts.get(s, 0) + 1
+            if len(ctx.term_counts_cache) < 200_000:
+                ctx.term_counts_cache[id(doc)] = (counts, doc)
+        else:
+            counts = cached[0]
+        if not query:
+            return {}
+        return {t: c for t, c in counts.items() if t in query}
+
+    async def _fast_list_entities(
+        runner: Any,
+        ns: str,
+        *,
+        type: str | None,
+        name: str | None,
+        skip: int,
+        limit: int,
+        canonical: Any = None,
+        after: str | None = None,
+        placeholder: bool | None = None,
+    ) -> list[Any]:
+        ctx = _FAST_CTX.get()
+        if ctx is None:
+            return await orig_list_entities(
+                runner, ns, type=type, name=name, skip=skip, limit=limit,
+                canonical=canonical, after=after, placeholder=placeholder,
+            )
+        key = (id(runner), ns, type, name, skip, limit, after, placeholder,
+               id(canonical) if canonical is not None else 0)
+        cached = ctx.list_entities_cache.get(key)
+        if cached is None:
+            cached = await orig_list_entities(
+                runner, ns, type=type, name=name, skip=skip, limit=limit,
+                canonical=canonical, after=after, placeholder=placeholder,
+            )
+            if len(ctx.list_entities_cache) < 50_000:
+                ctx.list_entities_cache[key] = cached
+        return list(cached)
+
     _sg_retrieval.stem = _fast_stem
     _sg_retrieval._token_list = _fast_token_list
     _sg_retrieval._code_words = _fast_code_words
     _sg_retrieval._entity_doc = _fast_entity_doc
     _sg_retrieval._chunk_texts = _fast_chunk_texts
+    _sg_retrieval._term_counts = _fast_term_counts
+    _sg_ops.list_entities = _fast_list_entities
     _HOOKS_INSTALLED = True
 
 
