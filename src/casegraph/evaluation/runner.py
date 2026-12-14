@@ -40,7 +40,7 @@ from casegraph.evaluation.multihop import (
 )
 from casegraph.evaluation.report import METRIC_COLUMNS, render_report
 from casegraph.evaluation.splits import build_splits, load_splits, select_split, write_splits
-from casegraph.evaluation.stats import bootstrap_ci
+from casegraph.evaluation.stats import bootstrap_ci, paired_bootstrap_diff
 from casegraph.graph.build import source_map_path
 from casegraph.graph.gateway import GraphGateway
 from casegraph.ingestion.register import register_corpus
@@ -61,6 +61,49 @@ GRAPH_SYSTEMS = {"D", "F"}
 DIAGNOSTIC_ORACLE = "ORACLE"
 DIAGNOSTIC_ABSTAIN = "ALWAYS-ABSTAIN"
 NULL_PHRASE = "Insufficient information."
+
+# Primary comparisons (§8.7 / PROTOCOL §4), each (a, b) read as "a - b".
+PRIMARY_COMPARISONS: tuple[tuple[str, str], ...] = (
+    ("D", "A"),
+    ("D", "B"),
+    ("D", "E"),
+    ("F", "E"),
+    ("C", "B"),
+)
+
+
+def build_comparisons(
+    correct_by_system: dict[str, dict[str, float]],
+    query_order: list[str],
+    pairs: tuple[tuple[str, str], ...] = PRIMARY_COMPARISONS,
+) -> list[dict[str, Any]]:
+    """Paired bootstrap of per-question correctness for the primary comparisons.
+
+    A difference is meaningful only if its 95% paired interval excludes zero (§8.7).
+    Pairs whose systems are not both present (or lack a posted result for a question)
+    are skipped.
+    """
+    out: list[dict[str, Any]] = []
+    for a, b in pairs:
+        rows_a, rows_b = correct_by_system.get(a), correct_by_system.get(b)
+        if rows_a is None or rows_b is None:
+            continue
+        if any(qid not in rows_a or qid not in rows_b for qid in query_order):
+            continue
+        va = [rows_a[qid] for qid in query_order]
+        vb = [rows_b[qid] for qid in query_order]
+        diff, lo, hi = paired_bootstrap_diff(va, vb)
+        out.append(
+            {
+                "a": a,
+                "b": b,
+                "diff": diff,
+                "lo": lo,
+                "hi": hi,
+                "meaningful": bool(lo > 0.0 or hi < 0.0),
+            }
+        )
+    return out
 
 
 @dataclass
@@ -544,6 +587,11 @@ async def run(
         for system in systems
     }
 
+    correct_by_system: dict[str, dict[str, float]] = {system: {} for system in systems}
+    for r in rows:
+        correct_by_system[r.system][r.query_id] = float(r.correct)
+    comparisons = build_comparisons(correct_by_system, [qid for qid, _ in selected])
+
     diag_by_type: dict[str, dict[str, dict]] = {}
     diag_overall: dict[str, dict] = {}
     if diag_rows:
@@ -598,6 +646,7 @@ async def run(
         "meta": meta,
         "overall": overall,
         "by_type": by_type,
+        "comparisons": comparisons,
         "diagnostics": {"overall": diag_overall, "by_type": diag_by_type},
     }
 

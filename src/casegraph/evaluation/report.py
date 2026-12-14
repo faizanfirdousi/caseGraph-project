@@ -133,6 +133,25 @@ def render_report(data: dict) -> str:
         lines.extend(_table(labels, merged))
         lines.append("")
 
+    comparisons = data.get("comparisons") or []
+    if comparisons:
+        lines.append("## Primary comparisons (paired bootstrap on per-question correctness)")
+        lines.append("")
+        lines.append(
+            "Difference of accuracy (`a − b`); a difference is called meaningful only if its "
+            "95% paired bootstrap interval excludes zero (§8.7 / PROTOCOL §4)."
+        )
+        lines.append("")
+        lines.append("| Comparison | Δ Acc | 95% CI | Meaningful |")
+        lines.append("| --- | --- | --- | --- |")
+        for comp in comparisons:
+            mark = "yes" if comp.get("meaningful") else "no"
+            lines.append(
+                f"| {comp['a']} − {comp['b']} | {comp['diff']:+.3f} | "
+                f"[{comp['lo']:+.3f}, {comp['hi']:+.3f}] | {mark} |"
+            )
+        lines.append("")
+
     lines.append("## Latency and cost")
     lines.append("")
     lines.append("| System | p50 ms | p95 ms | cost/query (USD) |")
