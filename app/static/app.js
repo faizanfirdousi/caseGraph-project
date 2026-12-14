@@ -45,9 +45,12 @@ function switchTab(tabName) {
   document.querySelectorAll(".tabs .tab[data-tab]").forEach(b => {
     b.classList.toggle("active", b.dataset.tab === tabName);
   });
-  ["ask", "documents", "snapshots", "discrepancies"].forEach(t => {
+  ["overview", "graph", "ask", "documents", "snapshots", "discrepancies"].forEach(t => {
     document.getElementById("tab-" + t).classList.toggle("hidden", t !== tabName);
   });
+  if (typeof onTabShown === "function") onTabShown(tabName);
+  if (tabName === "overview") loadOverview();
+  if (tabName === "graph") loadGraph(false);
   if (tabName === "documents") loadDocuments();
   if (tabName === "snapshots") runDiff();
   if (tabName === "discrepancies") loadDiscrepancies();
@@ -102,6 +105,16 @@ async function loadWorkspaceScope() {
   if (!currentWsId) return;
   const h = await (await fetch("/healthz")).json();
   ingestIsEnabled = Boolean(h.ingest_enabled);
+  // Public demo: read-only. Hide actions the server would refuse (403) and say so.
+  ["new-ws-btn", "archive-ws-btn"].forEach(id => {
+    const b = document.getElementById(id);
+    if (b) b.classList.toggle("hidden", Boolean(h.public_mode));
+  });
+  const backendBadge = document.getElementById("backend-badge");
+  if (backendBadge) {
+    backendBadge.textContent = `Graph DB: ${h.backend === "hydradb" ? "HydraDB" : h.backend}`
+      + (h.public_mode ? " · read-only public demo" : "");
+  }
   document.getElementById("ingest-disabled-note").classList.toggle("hidden", ingestIsEnabled);
   ["open-ingest-btn", "load-sample-btn", "docs-add-btn", "cta-paste-btn", "cta-upload-btn", "cta-sample-btn"].forEach(id => {
     const el = document.getElementById(id);
@@ -151,6 +164,8 @@ async function loadWorkspaceScope() {
   renderDocuments(docs);
   await runDiff();
   await loadDiscrepancies();
+
+  if (typeof onCaseChanged === "function") onCaseChanged();
 
   const activeJob = jobs.find(j => j.status === "queued" || j.status === "running") || jobs[0];
   if (activeJob && (activeJob.status === "queued" || activeJob.status === "running" || activeJob.job_id === activeJobId || activeJob.status === "failed")) {
@@ -436,6 +451,40 @@ async function runAsk() {
       isStub ? "No quotes emitted (stub mode)." : "No verified quotes emitted."));
   }
 
+  const graphFacts = data.graph_path || [];
+  const graphNode = graphFacts.length
+    ? el("div", { className: "graph-path" }, [
+        el("div", { className: "row", style: { justifyContent: "space-between" } }, [
+          el("strong", null, "Graph path used (SelfGraph case graph)"),
+          el("span", { className: "row" }, [
+            el("span", { className: "meta" }, `${graphFacts.length} relation(s), each backed by a source quote`),
+            el("button", { className: "secondary mini", onClick: () => answerOnGraph(graphFacts, question) }, "Show on graph →"),
+          ]),
+        ]),
+        ...graphFacts.map(f => {
+          const src = (f.sources || [])[0] || {};
+          return el("div", { className: "gp-row" }, [
+            el("div", { className: "gp-triple" }, [
+              el("span", { className: "gp-node", title: f.from?.type || "" }, f.from?.name || f.from?.id || "?"),
+              el("span", { className: "gp-edge" }, `—${f.type || "RELATED"}→`),
+              el("span", { className: "gp-node", title: f.to?.type || "" }, f.to?.name || f.to?.id || "?"),
+            ]),
+            el("div", { className: "meta" }, [
+              `${src.publisher || "?"} · ${src.published_at || "?"}${(f.sources || []).length > 1 ? ` · +${f.sources.length - 1} more source(s)` : ""} · `,
+              el("mark", null, src.quote || ""),
+              src.version_id
+                ? el("button", {
+                    className: "secondary gp-open",
+                    onClick: () => openDocumentAtSpan(src.version_id, src.char_start, src.char_end, null),
+                  }, "Open source")
+                : null,
+            ]),
+          ]);
+        }),
+      ])
+    : el("div", { className: "meta", style: { marginTop: "8px" } },
+        "No graph relations matched this question; answer relies on passage retrieval only.");
+
   const unknownsNode = (data.unknowns || []).length
     ? el("div", { style: { marginTop: "10px" } }, [
         el("strong", null, "Unknowns:"),
@@ -479,6 +528,7 @@ async function runAsk() {
         el("div", { className: "signal" }, [el("strong", null, "Quote Support"), `${sig.support?.verified_claims ?? 0} verified / ${sig.support?.rejected_claims ?? 0} rejected`]),
       ]),
       brokenNode,
+      graphNode,
       el("div", null, [
         el("strong", null, isStub ? "Extracted Passages (stub, unverified)" : "Verified Citations"),
         ...claimsNodes,
@@ -538,7 +588,7 @@ async function loadDiscrepancies() {
   const nodes = items.map(d =>
     el("div", { className: "card" }, [
       el("div", { className: "row", style: { justifyContent: "space-between" } }, [
-        el("strong", null, `${d.subject_id || ""} · ${d.predicate || ""}`),
+        el("strong", null, `${String(d.predicate || "").replace(/_/g, " ").replace(/^./, c => c.toUpperCase())} · ${String(d.subject_id || "").split(":").pop().replace(/-/g, " ")}`),
         el("div", null, [
           el("span", { className: "badge partially_supported" }, d.verdict || ""),
           " ",

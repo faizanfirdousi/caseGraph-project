@@ -15,3 +15,8 @@ results
 .env
 .env.*
 
+data/workspaces/*/graph.kuzu
+data/workspaces/*/graph.kuzu.wal
+data/workspaces/*/uploads
+data/workspaces/*/exports
+data/workspaces/**/*.bak*

@@ -1,19 +1,49 @@
 # CaseGraph
 
-Evidence-intelligence system: ingest news, keep every statement tied to its source passage, track three clocks (event / published / known), and answer multi-hop questions with mechanically checked citations.
+**An evidence workspace for analysts tracking a developing story.** Drop in the articles; CaseGraph
+turns them into a temporal knowledge graph in **HydraDB** (via **SelfGraph**), and every answer comes back
+with (1) the **graph path** it used — entity → relation → entity, each edge backed by a source quote —
+(2) **verbatim quotes checked mechanically** against the source text, (3) which outlets are actually
+**independent**, and (4) what was known **at any earlier snapshot**. When sources disagree (a death toll,
+a casualty count), it shows the discrepancy instead of picking one.
 
-**Primary artifact:** `make eval` — six retrieval systems, one answer model, MultiHop-RAG, per-type results with bootstrap CIs.
+Who pays: newsroom verification desks, OSINT / risk-intelligence teams, and compliance or legal
+investigators — people who must show *why* they believe a claim, not just state it.
 
-## Status
+## How it works
 
-Gate 0 complete. See [`docs/gate0.md`](docs/gate0.md).
+| Layer | Store | Role |
+| --- | --- | --- |
+| L1 evidence | SQLite (WAL) | documents, versions, passages, claims with char spans, ingestion runs, costs — the source of truth |
+| L2 graph | **HydraDB 0.5.0** via SelfGraph 0.3.0 | typed entities + relations with evidence, `as_of` / `known_at` reads, BFS traversal; one namespace per case |
 
-- Backend for reported numbers: **HydraDB 0.5.0** via Docker (`make hydradb-up`)
-- Dev fallback: KuzuStore
-- MultiHop-RAG: 609 articles, 2556 questions; **self-defined** stratified split in `eval/data/splits.json` (no upstream official split)
-- L1 (SQLite WAL) corpus registration and L2 (SelfGraph) graph build are wired: `make ingest` → `make build-graph`
-- Systems A/B/C/E run offline (hashing embedder + extractive answerer); **D/F need the graph** (`make graph` first)
-- Full-corpus L2 builds are **superlinear** on both backends (SelfGraph scans an unindexed entity-key table per insert). The dev graph is therefore built on Kuzu (`CASEGRAPH_BACKEND=kuzu`, ~6 min, 8 GB pool); a full HydraDB build is a long one-time step for the reported run. See [`docs/gate0.md`](docs/gate0.md).
+Ask = BM25 passages ⊕ HydraDB graph traversal (RRF, per document) → packer with publisher/date headers
+→ graph facts appended (never citable) → LLM (JSON) → quote verifier (rejects any quote not verbatim in a
+packed passage) → answerability gate → independence clusters.
+
+L2 is always rebuildable from L1 with **no LLM calls** (`workspaces/reindex.py`): the deploy image starts
+a fresh HydraDB and replays each case on boot.
+
+## Status (15 Dec 2026)
+
+- **HydraDB is the graph DB for both the product and the benchmark** (`store.backend: hydradb`).
+  Kuzu remains only as a local dev fallback.
+- Benchmark graph: all 609 MultiHop-RAG articles, **LLM extraction** (Qwen3-Next-80B on Bedrock),
+  built into HydraDB in ~25 min (`make build-graph`, `--concurrency 8`). Provenance is read from
+  `source_map.hydradb_meta.json` and printed in every report header.
+- Earlier dev runs (ledger) used a **regex-extracted Kuzu graph** that was mislabelled `extraction: llm`
+  in its report header. That labelling bug is fixed (the header now reports how the graph was *built*);
+  those runs are not results.
+- MultiHop-RAG has no official split; we use a seeded, stratified, self-defined split
+  (`eval/data/splits.json`): dev = 100 (25/type), test = 400.
+
+### HydraDB findings (worth knowing if you build on 0.5.0)
+
+1. Responses are capped by admission control (100k rows, 64 MiB cursor buffer). CaseGraph preloads its
+   read cache in keyset pages of 10k (graph retrieval p50 went from 46 s to ~1.5 s on the 609-doc graph).
+2. With `CLOUD_PROVIDER=local`, recreating the container on an existing volume makes every later write
+   fail (`PutMode::Update not yet implemented by LocalFileSystem`); `docker restart` is fine.
+   CaseGraph treats HydraDB as rebuildable from SQLite, so deploys always start on a fresh volume.
 
 ## Quick start
 

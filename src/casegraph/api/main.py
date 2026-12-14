@@ -39,6 +39,7 @@ from casegraph.ingestion.url_fetch import (
     fetch_url_draft,
 )
 from casegraph.reasoning.answer import Answerer
+from casegraph.reasoning.case_view import case_graph, case_overview, connection_path
 from casegraph.reasoning.discrepancy import (
     detect_and_store_discrepancies,
     list_discrepancies,
@@ -84,7 +85,27 @@ from casegraph.workspaces.manager import (
     WorkspaceNotFoundError,
 )
 
-STATIC_DIR = Path(__file__).resolve().parents[3] / "app" / "static"
+
+def resolve_static_dir() -> Path:
+    """Locate the prebuilt UI.
+
+    ``CASEGRAPH_STATIC_DIR`` wins; otherwise the repo checkout next to the source tree
+    (editable installs), then ``app/static`` under the working directory. The last one
+    covers a regular ``pip install .``, where this file lives in site-packages.
+    """
+    env = os.environ.get("CASEGRAPH_STATIC_DIR")
+    if env:
+        return Path(env)
+    for candidate in (
+        Path(__file__).resolve().parents[3] / "app" / "static",
+        Path.cwd() / "app" / "static",
+    ):
+        if (candidate / "index.html").exists():
+            return candidate
+    return Path(__file__).resolve().parents[3] / "app" / "static"
+
+
+STATIC_DIR = resolve_static_dir()
 DEFAULT_MANIFEST = Path(os.environ.get("CASEGRAPH_MANIFEST", "data/incident/manifest.json"))
 DEFAULT_SEED_FILE = Path(os.environ.get("CASEGRAPH_SEED_EXTRACTIONS", "data/incident/seed_extractions.json"))
 DEFAULT_WORKSPACE = Path(os.environ.get("CASEGRAPH_WORKSPACE_DIR", "data/workspace_fictional"))
@@ -736,6 +757,7 @@ def create_app(
                 "open_workspaces": len(mgr.open_workspace_ids()),
                 "max_open_workspaces": mgr.max_open,
                 "ingest_enabled": ingest_enabled(),
+                "public_mode": public,
             }
 
     # --- Workspace CRUD & Lifecycle ---
@@ -1239,6 +1261,39 @@ def create_app(
     @app.get("/workspaces/{workspace_id}/discrepancies")
     async def ws_discrepancies(workspace_id: str) -> dict[str, Any]:
         return await _do_discrepancies(workspace_id)
+
+    async def _do_case_view(workspace_id: str, fn: Any, *args: Any) -> dict[str, Any]:
+        mgr = _mgr()
+        try:
+            async with mgr.lease(workspace_id) as ws:
+                async with ws.graph_lock:
+                    result = await fn(ws.store, ws.gateway, *args)
+                result["workspace_id"] = ws.workspace_id
+                result["fictional"] = ws.fictional
+                return result
+        except HTTPException:
+            raise
+        except Exception as exc:
+            if type(exc).__name__ == "NotFoundError":
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise _map_ws_error(exc) from exc
+
+    @app.get("/workspaces/{workspace_id}/overview")
+    async def ws_overview(workspace_id: str) -> dict[str, Any]:
+        """Deterministic case findings: contradictions, changed facts, single-source links."""
+        return await _do_case_view(workspace_id, case_overview)
+
+    @app.get("/workspaces/{workspace_id}/graph")
+    async def ws_graph(workspace_id: str) -> dict[str, Any]:
+        """Entity graph with evidence-backed edges and first-known times."""
+        return await _do_case_view(workspace_id, case_graph)
+
+    @app.get("/workspaces/{workspace_id}/graph/path")
+    async def ws_graph_path(workspace_id: str, src: str, dst: str) -> dict[str, Any]:
+        """Shortest evidence-backed connection between two entities."""
+        if not src.strip() or not dst.strip() or src == dst:
+            raise HTTPException(status_code=422, detail="pick two different entities")
+        return await _do_case_view(workspace_id, connection_path, src.strip(), dst.strip())
 
     @app.post("/workspaces/{workspace_id}/discrepancies/{discrepancy_id}/reviews")
     async def ws_review_discrepancy(
