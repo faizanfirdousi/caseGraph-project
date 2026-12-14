@@ -106,7 +106,9 @@ CREATE TABLE IF NOT EXISTS eval_runs (
   git_sha TEXT,
   config_hash TEXT,
   split TEXT,
-  started_at TEXT
+  started_at TEXT,
+  status TEXT NOT NULL DEFAULT 'completed',
+  failed_count INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS eval_results (
@@ -119,6 +121,11 @@ CREATE TABLE IF NOT EXISTS eval_results (
   correct INTEGER,
   latency_ms REAL,
   cost_usd REAL,
+  status TEXT NOT NULL DEFAULT 'unknown',
+  failed INTEGER NOT NULL DEFAULT 0,
+  error TEXT,
+  attempts INTEGER NOT NULL DEFAULT 1,
+  cached INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (run_id, query_id, system)
 );
 

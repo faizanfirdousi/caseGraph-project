@@ -422,5 +422,15 @@ def test_b1_spend_cap_race_6_concurrent_extractions(
 def test_b1_gemini_and_groq_model_rates_known() -> None:
     assert get_model_rates("gemini/gemini-3.5-flash-lite") == (0.30, 2.50)
     assert get_model_rates("groq/openai/gpt-oss-120b") == (0.15, 0.60)
+    assert get_model_rates("bedrock_mantle/qwen.qwen3-next-80b-a3b-instruct") == (0.14, 1.20)
+    assert get_model_rates("bedrock_mantle/nvidia.nemotron-super-3-120b") == (0.15, 0.65)
     cost = compute_cost_usd("gemini/gemini-3.5-flash-lite", 1_000_000, 1_000_000)
     assert cost == pytest.approx(2.80, rel=1e-9)
+    qwen_cost = compute_cost_usd("bedrock_mantle/qwen.qwen3-next-80b-a3b-instruct", 1_000_000, 1_000_000)
+    assert qwen_cost == pytest.approx(1.34, rel=1e-9)
+    nemo_cost = compute_cost_usd("bedrock_mantle/nvidia.nemotron-super-3-120b", 1_000_000, 1_000_000)
+    assert nemo_cost == pytest.approx(0.80, rel=1e-9)
+    # Regional and converse/ routing prefixes normalize to pinned Bedrock rates.
+    assert get_model_rates("bedrock_mantle/us-east-1/nvidia.nemotron-super-3-120b") == (0.15, 0.65)
+    assert get_model_rates("bedrock/converse/us-east-1/amazon.nova-lite-v1:0") == (0.06, 0.24)
+    assert get_model_rates("bedrock/amazon.titan-embed-text-v2:0") == (0.02, 0.0)

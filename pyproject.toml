@@ -33,6 +33,9 @@ dev = [
   "pytest>=8.0",
   "pytest-asyncio>=0.24",
   "ruff>=0.8",
+  # Benchmark-only: System B's open-source embedder (local/BAAI/bge-base-en-v1.5).
+  # The product never embeds, so the deploy image does not install it.
+  "fastembed==0.10.0",
 ]
 
 [project.scripts]

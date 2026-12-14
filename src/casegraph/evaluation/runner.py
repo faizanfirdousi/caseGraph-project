@@ -12,9 +12,11 @@ import asyncio
 import hashlib
 import json
 import math
+import random
 import statistics
 import sys
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -24,6 +26,8 @@ import numpy as np
 import yaml
 
 from casegraph.config import (
+    MissingCredentialsError,
+    StubNotAllowedError,
     enforce_stub_policy,
     load_env,
     resolve_modes,
@@ -38,6 +42,7 @@ from casegraph.evaluation.multihop import (
     load_corpus,
     load_qa,
 )
+from casegraph.evaluation.product_system import ProductRetriever, QueryCapturingGateway, pack_product
 from casegraph.evaluation.report import METRIC_COLUMNS, render_report
 from casegraph.evaluation.splits import build_splits, load_splits, select_split, write_splits
 from casegraph.evaluation.stats import bootstrap_ci, paired_bootstrap_diff
@@ -57,7 +62,7 @@ from casegraph.storage.cache import DiskCache
 from casegraph.storage.sqlite import EvidenceStore
 
 DEFAULT_SYSTEMS = ["A", "B", "C", "E"]
-GRAPH_SYSTEMS = {"D", "F"}
+GRAPH_SYSTEMS = {"D", "F", "G", "H"}
 DIAGNOSTIC_ORACLE = "ORACLE"
 DIAGNOSTIC_ABSTAIN = "ALWAYS-ABSTAIN"
 NULL_PHRASE = "Insufficient information."
@@ -69,6 +74,12 @@ PRIMARY_COMPARISONS: tuple[tuple[str, str], ...] = (
     ("D", "E"),
     ("F", "E"),
     ("C", "B"),
+    # G = the CaseGraph product pipeline (BM25+graph fusion + graph facts, same budget).
+    ("G", "B"),
+    ("G", "E"),
+    ("G", "A"),
+    # H = G without graph facts (ablation): isolates what the facts add.
+    ("G", "H"),
 )
 
 
@@ -128,6 +139,172 @@ class QueryResult:
     latency_ms: float
     cost_usd: float
     context_hash: str
+    failed: int = 0
+    error: str | None = None
+    cached: int = 0
+    attempts: int = 1
+    api_attempts: int = 0
+    api_successes: int = 0
+    api_failures: int = 0
+    api_cost_usd: float = 0.0
+
+
+@dataclass
+class AnswerCallStats:
+    """Explicit per-call API attempt/success/failure/cache counters (never inferred)."""
+
+    api_attempts: int = 0
+    api_successes: int = 0
+    api_failures: int = 0
+    cache_hits: int = 0
+    api_cost_usd: float = 0.0
+
+    def merge(self, other: AnswerCallStats) -> None:
+        self.api_attempts += other.api_attempts
+        self.api_successes += other.api_successes
+        self.api_failures += other.api_failures
+        self.cache_hits += other.cache_hits
+        self.api_cost_usd += other.api_cost_usd
+
+
+@dataclass(frozen=True)
+class RetryConfig:
+    """Bounded exponential-backoff + jitter retry policy for transient LLM errors."""
+
+    max_attempts: int = 5
+    base_delay: float = 1.0
+    max_delay: float = 30.0
+    sleep_fn: Callable[[float], Awaitable[None]] | None = None
+    jitter_fn: Callable[[], float] = random.random
+
+
+_NON_RETRYABLE_TOKENS = (
+    "authentication",
+    "unauthorized",
+    "forbidden",
+    "permission",
+    "badrequest",
+    "invalidrequest",
+    "unprocessable",
+    "notfound",
+    "missingcredentials",
+    "stubnotallowed",
+)
+
+_RETRYABLE_TOKENS = (
+    "ratelimit",
+    "serviceunavailable",
+    "internalserver",
+    "badgateway",
+    "gatewaytimeout",
+    "apiconnection",
+    "apitimeout",
+    "timeout",
+    "temporarilyunavailable",
+    "connecterror",
+    "readtimeout",
+    "writetimeout",
+    "pooltimeout",
+)
+
+
+def is_retryable_answer_error(exc: Exception) -> bool:
+    """Return True only for transient 429/5xx/network/timeout errors; fail fast on auth/config/4xx."""
+    if isinstance(exc, (MissingCredentialsError, StubNotAllowedError, ValueError, TypeError, KeyError)):
+        return False
+
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        resp = getattr(exc, "response", None)
+        status = getattr(resp, "status_code", None)
+    if isinstance(status, int):
+        # 408: litellm.Timeout (a hung provider read) is transient, not a client error.
+        return status in (408, 429) or 500 <= status < 600
+
+    cls_name = type(exc).__name__.lower()
+    if any(tok in cls_name for tok in _NON_RETRYABLE_TOKENS):
+        return False
+
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+    if any(tok in cls_name for tok in _RETRYABLE_TOKENS):
+        return True
+
+    msg = str(exc).lower()
+    return any(
+        tok in msg
+        for tok in (
+            "429",
+            "500",
+            "502",
+            "503",
+            "504",
+            "rate limit",
+            "service unavailable",
+            "temporarily unavailable",
+            "timed out",
+            "timeout",
+            "connection reset",
+            "connection aborted",
+            "try again later",
+        )
+    )
+
+
+
+def read_graph_build_meta(source_map_file: Path) -> dict[str, Any] | None:
+    """Return the ``<source_map>_meta.json`` written by ``make build-graph``, if present."""
+    meta_path = source_map_file.with_name(f"{source_map_file.stem}_meta.json")
+    if not meta_path.exists():
+        return None
+    try:
+        return json.loads(meta_path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+async def _answer_with_retry(
+    answerer: Answerer,
+    query: str,
+    packed: Any,
+    *,
+    system: str,
+    retry_cfg: RetryConfig,
+) -> tuple[Any | None, AnswerCallStats, Exception | None]:
+    """Invoke ``answerer.answer`` with bounded retries on transient errors and explicit API accounting."""
+    stats = AnswerCallStats()
+    if answerer.mode != "llm":
+        ans = answerer.answer(query, packed, system_id=system)
+        return ans, stats, None
+
+    max_attempts = max(1, int(retry_cfg.max_attempts))
+    sleep = retry_cfg.sleep_fn or asyncio.sleep
+    last_exc: Exception | None = None
+
+    for attempt in range(1, max_attempts + 1):
+        try:
+            ans = answerer.answer(query, packed, system_id=system)
+        except Exception as exc:
+            stats.api_attempts += 1
+            stats.api_failures += 1
+            last_exc = exc
+            if not is_retryable_answer_error(exc):
+                raise
+            if attempt >= max_attempts:
+                return None, stats, exc
+            raw_delay = min(float(retry_cfg.max_delay), float(retry_cfg.base_delay) * (2 ** (attempt - 1)))
+            delay = raw_delay * (0.5 + 0.5 * float(retry_cfg.jitter_fn()))
+            await sleep(delay)
+        else:
+            if ans.cached:
+                stats.cache_hits += 1
+            else:
+                stats.api_attempts += 1
+                stats.api_successes += 1
+                stats.api_cost_usd += float(getattr(ans, "cost_usd", 0.0) or 0.0)
+            return ans, stats, None
+
+    return None, stats, last_exc
 
 
 class CachedRetriever:
@@ -198,7 +375,8 @@ def build_retrievers(
 ) -> dict[str, Any]:
     publishers = {r.publisher for r in records if r.publisher}
     retrievers: dict[str, Any] = {}
-    bm25 = BM25Retriever(records) if "A" in systems else None
+    bm25 = BM25Retriever(records) if {"A", "E", "G", "H"} & set(systems) else None
+    capturing = QueryCapturingGateway(gateway) if gateway is not None else None
     vector = VectorRetriever(records, embedder) if {"B", "C", "E", "F"} & set(systems) else None
     if "A" in systems:
         retrievers["A"] = bm25
@@ -209,7 +387,7 @@ def build_retrievers(
     shared_graph = (
         CachedRetriever(
             GraphRetriever(
-                gateway, records, source_map=source_map, depth=cfg.get("bfs_depth", 2)
+                capturing, records, source_map=source_map, depth=cfg.get("bfs_depth", 2)
             )
         )
         if (GRAPH_SYSTEMS & set(systems))
@@ -227,6 +405,23 @@ def build_retrievers(
         retrievers["F"] = FusionRetriever(
             "F", [vector, shared_graph], k=cfg.get("rrf_k", 60), key=by_document
         )
+    if "G" in systems:
+        if gateway is None:
+            raise RuntimeError("System G needs a graph; run `make build-graph` first.")
+        retrievers["G"] = ProductRetriever(
+            FusionRetriever("G", [bm25, shared_graph], k=cfg.get("rrf_k", 60), key=by_document),
+            capturing,
+            records,
+        )
+    if "H" in systems:
+        if gateway is None:
+            raise RuntimeError("System H needs a graph; run `make build-graph` first.")
+        retrievers["H"] = ProductRetriever(
+            FusionRetriever("H", [bm25, shared_graph], k=cfg.get("rrf_k", 60), key=by_document),
+            capturing,
+            records,
+            include_facts=False,
+        )
     return retrievers
 
 
@@ -243,6 +438,8 @@ async def _run_one(
     by_url: dict[str, Any],
     known_document_ids: set[str],
     origin_map: dict[str, str],
+    retry_cfg: RetryConfig | None = None,
+    api_usage: AnswerCallStats | None = None,
 ) -> QueryResult:
     query = question["query"]
     gold_answer = question.get("answer")
@@ -291,20 +488,77 @@ async def _run_one(
     else:
         candidates = await retriever.retrieve(request)
 
-    packed = pack_candidates(
-        candidates,
-        budget_tokens=cfg.get("context_budget_tokens", 4000),
-        include_header=cfg.get("passage_header", True),
-        origin_by_document=origin_map,
-        max_documents=cfg.get("pack_k", 5),
+    if isinstance(retriever, ProductRetriever):
+        packed = await pack_product(
+            retriever,
+            query,
+            candidates,
+            budget_tokens=cfg.get("context_budget_tokens", 4000),
+            include_header=cfg.get("passage_header", True),
+            origin_by_document=origin_map,
+            max_documents=cfg.get("pack_k", 5),
+        )
+    else:
+        packed = pack_candidates(
+            candidates,
+            budget_tokens=cfg.get("context_budget_tokens", 4000),
+            include_header=cfg.get("passage_header", True),
+            origin_by_document=origin_map,
+            max_documents=cfg.get("pack_k", 5),
+        )
+    active_retry = retry_cfg or RetryConfig()
+    answer, call_stats, err = await _answer_with_retry(
+        answerer,
+        query,
+        packed,
+        system=system,
+        retry_cfg=active_retry,
     )
-    answer = answerer.answer(query, packed, system_id=system)
+    if api_usage is not None:
+        api_usage.merge(call_stats)
+    latency_ms = (time.perf_counter() - started) * 1000.0
+
+    unique_packed_docs = list(dict.fromkeys(packed.document_ids))
+    metrics = evidence_metrics(unique_packed_docs, gold_docs, k=5)
+
+    if answer is None:
+        err_msg = f"{type(err).__name__}: {err}" if err is not None else "Unknown LLM failure"
+        return QueryResult(
+            run_id=run_id,
+            query_id=query_id,
+            system=system,
+            query_type=query_type,
+            correct=0,
+            recall_at_5=metrics.recall_at_k,
+            precision_at_5=metrics.precision_at_k,
+            mrr=metrics.mrr,
+            multi_source=metrics.multi_source_coverage,
+            citation_precision=None,
+            citations_made=0,
+            abstained=0,
+            is_null=int(is_null),
+            answer="",
+            status="error",
+            gold_documents=gold_docs,
+            retrieved_documents=unique_packed_docs,
+            latency_ms=latency_ms,
+            cost_usd=0.0,
+            context_hash=answer_context_hash(packed.context_text),
+            failed=1,
+            error=err_msg,
+            cached=0,
+            attempts=call_stats.api_attempts,
+            api_attempts=call_stats.api_attempts,
+            api_successes=call_stats.api_successes,
+            api_failures=call_stats.api_failures,
+            api_cost_usd=0.0,
+        )
+
     report = gate.evaluate(query, packed)
 
     status = answer.status
     if report.insufficient and status == "supported":
         status = "insufficient"
-    latency_ms = (time.perf_counter() - started) * 1000.0
 
     passages_by_doc: dict[str, list[str]] = {}
     for p in packed.passages:
@@ -324,9 +578,7 @@ async def _run_one(
     pred = NULL_PHRASE if (abstained or not answer.answer) else answer.answer
     correct = int(answer_correct(pred, gold_answer) if gold_answer is not None else False)
 
-    unique_packed_docs = list(dict.fromkeys(packed.document_ids))
-    metrics = evidence_metrics(unique_packed_docs, gold_docs, k=5)
-
+    total_attempts = max(1, call_stats.api_attempts if call_stats.api_attempts > 0 else 1)
     return QueryResult(
         run_id=run_id,
         query_id=query_id,
@@ -348,6 +600,14 @@ async def _run_one(
         latency_ms=latency_ms,
         cost_usd=answer.cost_usd,
         context_hash=answer_context_hash(packed.context_text),
+        failed=0,
+        error=None,
+        cached=int(bool(call_stats.cache_hits)),
+        attempts=total_attempts,
+        api_attempts=call_stats.api_attempts,
+        api_successes=call_stats.api_successes,
+        api_failures=call_stats.api_failures,
+        api_cost_usd=call_stats.api_cost_usd,
     )
 
 
@@ -396,6 +656,12 @@ def _agg(rows: list[QueryResult]) -> dict[str, Any]:
         "latency_p50": statistics.median(latencies) if latencies else float("nan"),
         "latency_p95": float(np.percentile(latencies, 95)) if latencies else float("nan"),
         "cost_mean": (sum(r.cost_usd for r in rows) / len(rows)) if rows else float("nan"),
+        "failed_count": sum(r.failed for r in rows),
+        "cache_hits": sum(r.cached for r in rows),
+        "api_attempts": sum(r.api_attempts for r in rows),
+        "api_successes": sum(r.api_successes for r in rows),
+        "api_failures": sum(r.api_failures for r in rows),
+        "api_cost_usd": sum(r.api_cost_usd for r in rows),
     }
 
 
@@ -430,6 +696,7 @@ async def run(
     rerun_reason: str | None = None,
     ledger_path: str | Path | None = DEFAULT_LEDGER_PATH,
     repo_root: str | Path = ".",
+    retry_config: RetryConfig | None = None,
 ) -> dict[str, Any]:
     load_env()
     cfg = load_config(config_path)
@@ -539,6 +806,8 @@ async def run(
         diag_names = [DIAGNOSTIC_ABSTAIN, DIAGNOSTIC_ORACLE] if include_diagnostics else []
         rows: list[QueryResult] = []
         diag_rows: list[QueryResult] = []
+        api_usage = AnswerCallStats()
+        active_retry = retry_config or RetryConfig()
         for query_id, question in selected:
             for system in systems:
                 rows.append(
@@ -554,6 +823,8 @@ async def run(
                         by_url=by_url,
                         known_document_ids=known_document_ids,
                         origin_map=origin_map,
+                        retry_cfg=active_retry,
+                        api_usage=api_usage,
                     )
                 )
             for dname in diag_names:
@@ -570,6 +841,8 @@ async def run(
                         by_url=by_url,
                         known_document_ids=known_document_ids,
                         origin_map=origin_map,
+                        retry_cfg=active_retry,
+                        api_usage=api_usage,
                     )
                 )
     finally:
@@ -611,10 +884,44 @@ async def run(
     # Rule 5: any run using a stub answerer / hashing embedder / regex extraction
     # must say so in its header, and its numbers must not be called results.
     non_default = list(modes.non_default_reasons)
+    # Report how the graph was actually BUILT, not what the config currently says:
+    # a graph built with regex extraction must never be labelled "llm".
+    graph_build: dict[str, Any] | None = None
+    if gateway is not None and source_map_file is not None:
+        graph_build = read_graph_build_meta(source_map_file)
+        built_with = (graph_build or {}).get("extraction")
+        if built_with is None:
+            extraction = "unverified (no graph build metadata)"
+            non_default.append("graph build provenance unknown (no *_meta.json next to source map)")
+        elif built_with != modes.extraction:
+            extraction = str(built_with)
+            non_default.append(
+                f"graph was built with extraction={built_with!r} (config says {modes.extraction!r})"
+            )
+        if graph_build and graph_build.get("backend") not in (None, gateway.backend):
+            non_default.append(
+                f"graph built on backend={graph_build.get('backend')!r} but read via {gateway.backend!r}"
+            )
     gstate = git_state(repo_root)
+
+    all_rows = rows + diag_rows
+    failures = [
+        {
+            "query_id": r.query_id,
+            "system": r.system,
+            "attempts": r.attempts,
+            "error": r.error,
+        }
+        for r in all_rows
+        if r.failed
+    ]
+    failed_count = len(failures)
+    run_status = "incomplete" if failed_count > 0 else "completed"
 
     run_record = {
         "run_id": run_id,
+        "run_status": run_status,
+        "incomplete": bool(failed_count > 0),
         "split": split,
         "systems": systems,
         "diagnostics": diag_names,
@@ -625,6 +932,7 @@ async def run(
         "source_map": str(source_map_file) if source_map_file is not None else None,
         "source_map_hash": file_hash(source_map_file) if source_map_file is not None else None,
         "extraction": extraction,
+        "graph_build": graph_build,
         "answer_mode": mode,
         "embedder": embedder_name,
         "model": answerer.model if mode == "llm" else "stub",
@@ -640,6 +948,16 @@ async def run(
             "extra": len(source_check["extra"]) if source_check else 0,
         },
         "non_default": non_default,
+        "failed_count": failed_count,
+        "failures": failures,
+        "api_usage": {
+            "api_attempts": api_usage.api_attempts,
+            "api_successes": api_usage.api_successes,
+            "api_failures": api_usage.api_failures,
+            "cache_hits": api_usage.cache_hits,
+            "api_cost_usd": round(api_usage.api_cost_usd, 8),
+            "total_cost_usd": round(sum(r.cost_usd for r in all_rows), 8),
+        },
     }
     meta = dict(run_record)
     data = {
@@ -655,10 +973,10 @@ async def run(
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "run_record.json").write_text(json.dumps(run_record, indent=2) + "\n")
     with (run_dir / "results.jsonl").open("w") as handle:
-        for row in rows + diag_rows:
+        for row in all_rows:
             handle.write(json.dumps(asdict(row)) + "\n")
     (run_dir / "report.md").write_text(render_report(data))
-    _persist_sqlite(store, meta, rows)
+    _persist_sqlite(store, meta, all_rows)
     store.close()
     if ledger_path is not None:
         append_ledger_entry(meta, overall, ledger_path=ledger_path, purpose=purpose or split)
@@ -672,31 +990,55 @@ async def run(
 
 
 def _persist_sqlite(store: EvidenceStore, meta: dict[str, Any], rows: list[QueryResult]) -> None:
+    failed_count = int(meta.get("failed_count") or 0)
+    run_status = str(meta.get("run_status") or ("incomplete" if failed_count > 0 else "completed"))
     store.execute(
-        "INSERT OR REPLACE INTO eval_runs(run_id, git_sha, config_hash, split, started_at) VALUES (?,?,?,?,?)",
-        (meta["run_id"], meta["git_sha"], meta["config_hash"], meta["split"], meta["created_at"]),
+        "INSERT OR REPLACE INTO eval_runs"
+        "(run_id, git_sha, config_hash, split, started_at, status, failed_count)"
+        " VALUES (?,?,?,?,?,?,?)",
+        (
+            meta["run_id"],
+            meta["git_sha"],
+            meta["config_hash"],
+            meta["split"],
+            meta["created_at"],
+            run_status,
+            failed_count,
+        ),
     )
     for row in rows:
+        db_answer = f"[ERROR] {row.error}" if row.failed else row.answer
         store.execute(
             "INSERT OR REPLACE INTO eval_results"
-            "(run_id, query_id, system, retrieved_json, context_hash, answer, correct, latency_ms, cost_usd)"
-            " VALUES (?,?,?,?,?,?,?,?,?)",
+            "(run_id, query_id, system, retrieved_json, context_hash, answer, correct, latency_ms, cost_usd,"
+            " status, failed, error, attempts, cached)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 row.run_id,
                 row.query_id,
                 row.system,
                 json.dumps(row.retrieved_documents),
                 row.context_hash,
-                row.answer,
+                db_answer,
                 row.correct,
                 row.latency_ms,
                 row.cost_usd,
+                row.status,
+                row.failed,
+                row.error,
+                row.attempts,
+                row.cached,
             ),
         )
     store.commit()
 
 
 def main(argv: list[str] | None = None) -> None:
+    import litellm
+
+    # A hung provider read must fail in minutes, not litellm's 600 s default; the
+    # retry policy (408/429/5xx) then retries it instead of stalling the run.
+    litellm.request_timeout = 120
     parser = argparse.ArgumentParser(prog="casegraph.evaluation.runner")
     parser.add_argument("--config", default="eval.yaml")
     parser.add_argument("--split", default="dev", choices=["dev", "test", "fast"])
@@ -735,7 +1077,14 @@ def main(argv: list[str] | None = None) -> None:
             rerun_reason=args.rerun_reason,
         )
     )
-    print(f"run {result['run_id']} -> {result['run_dir']}")
+    usage = result["meta"].get("api_usage") or {}
+    print(
+        f"run {result['run_id']} ({result['meta'].get('run_status', 'completed')}) -> {result['run_dir']} | "
+        f"api_attempts={usage.get('api_attempts', 0)} api_successes={usage.get('api_successes', 0)} "
+        f"api_failures={usage.get('api_failures', 0)} cache_hits={usage.get('cache_hits', 0)} "
+        f"failed_questions={result['meta'].get('failed_count', 0)} "
+        f"api_cost=${float(usage.get('api_cost_usd', 0.0)):.5f}"
+    )
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 PYTHON ?= .venv/bin/python
 PIP ?= .venv/bin/pip
 SPLIT ?= dev
-SYSTEMS ?= A,B,C,D,E,F
+SYSTEMS ?= A,B,C,D,E,F,G
 
 .PHONY: install hydradb-up hydradb-down gate0 ingest build-graph graph eval eval-fast test lint verify check-frozen product-eval
 
@@ -22,7 +22,7 @@ ingest:
 	$(PYTHON) -m casegraph.ingestion.register --config eval.yaml
 
 build-graph:
-	$(PYTHON) -m casegraph.graph.build --config eval.yaml
+	$(PYTHON) -m casegraph.graph.build --config eval.yaml --concurrency 8
 
 graph: ingest build-graph
 	@echo "L1 corpus registered and L2 graph built."

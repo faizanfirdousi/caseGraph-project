@@ -379,7 +379,19 @@ def test_cancel_budget_and_missing_key_fail_cleanly(tmp_path: Path, monkeypatch:
         asyncio.run(mgr2.close_all())
 
     # 3. No silent fallback when no API key and no llm_factory
-    for var in ("OPENAI_API_KEY", "OPENROUTER_API_KEY", "GEMINI_API_KEY", "GROQ_API_KEY", "CASEGRAPH_MODEL"):
+    for var in (
+        "OPENAI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "GEMINI_API_KEY",
+        "GROQ_API_KEY",
+        "BEDROCK_MANTLE_API_KEY",
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_PROFILE",
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
+        "CASEGRAPH_MODEL",
+    ):
         monkeypatch.setenv(var, "")
     monkeypatch.setattr("casegraph.config.load_env", lambda *_a, **_kw: None)
     from casegraph.workspaces.jobs import build_live_llm_client

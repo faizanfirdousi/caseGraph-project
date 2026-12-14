@@ -86,9 +86,11 @@ def verify_test_split_gate(
             f"--split test requires {protocol_relpath} to be committed strictly before tag {tag_name!r}."
         )
 
-    # 5. No existing test run for this config_hash unless --rerun-reason is given.
+    # 5. No existing completed test run for this config_hash unless --rerun-reason is given.
+    # Incomplete/errored runs remain inspectable in eval_runs but must not count as completed.
     existing = store.execute(
-        "SELECT run_id FROM eval_runs WHERE split = 'test' AND config_hash = ?",
+        "SELECT run_id FROM eval_runs WHERE split = 'test' AND config_hash = ? "
+        "AND COALESCE(status, 'completed') = 'completed'",
         (config_hash,),
     ).fetchall()
     if existing and not (rerun_reason and rerun_reason.strip()):

@@ -52,6 +52,29 @@ def test_g1_answerer_and_embedder_refuse_silent_fallback(
     with pytest.raises(MissingCredentialsError, match="GROQ_API_KEY"):
         require_api_key("test", model="groq/openai/gpt-oss-120b")
 
+    monkeypatch.delenv("BEDROCK_MANTLE_API_KEY", raising=False)
+    monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
+    monkeypatch.delenv("AWS_ACCESS_KEY_ID", raising=False)
+    monkeypatch.delenv("AWS_SECRET_ACCESS_KEY", raising=False)
+    monkeypatch.delenv("AWS_PROFILE", raising=False)
+    monkeypatch.delenv("AWS_WEB_IDENTITY_TOKEN_FILE", raising=False)
+    with pytest.raises(MissingCredentialsError, match="BEDROCK_MANTLE_API_KEY"):
+        require_api_key("test", model="bedrock_mantle/qwen.qwen3-next-80b-a3b-instruct")
+    with pytest.raises(MissingCredentialsError, match="AWS_BEARER_TOKEN_BEDROCK"):
+        require_api_key("test", model="bedrock/amazon.nova-lite-v1:0")
+
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "bearer-tok")
+    assert require_api_key("test", model="bedrock/amazon.nova-lite-v1:0") == "bearer-tok"
+    assert require_api_key("test", model="bedrock_mantle/qwen.qwen3-next-80b-a3b-instruct") == "bearer-tok"
+    monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
+
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIA_TEST")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "SECRET_TEST")
+    assert require_api_key("test", model="bedrock/converse/amazon.nova-lite-v1:0") == "aws-iam"
+    assert require_api_key("test", model="bedrock_mantle/nvidia.nemotron-super-3-120b") == "aws-iam"
+    monkeypatch.delenv("AWS_ACCESS_KEY_ID", raising=False)
+    monkeypatch.delenv("AWS_SECRET_ACCESS_KEY", raising=False)
+
     with pytest.raises(MissingCredentialsError):
         make_embedder(cache, embedder="text-embedding-3-small")
 
@@ -218,7 +241,15 @@ def test_g3_append_ledger_entry(tmp_path: Path) -> None:
 
 def test_resolve_default_model_prefers_gemini_when_present(monkeypatch: pytest.MonkeyPatch) -> None:
     _clear_api_key(monkeypatch)
-    for var in ("OPENROUTER_API_KEY", "GROQ_API_KEY", "CASEGRAPH_MODEL"):
+    for var in (
+        "OPENROUTER_API_KEY",
+        "GROQ_API_KEY",
+        "BEDROCK_MANTLE_API_KEY",
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "CASEGRAPH_MODEL",
+    ):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("GEMINI_API_KEY", "dummy-gemini")
     monkeypatch.setattr("casegraph.config.dotenv_values", lambda *_a, **_kw: {"GEMINI_API_KEY": "dummy-gemini"})
@@ -226,3 +257,31 @@ def test_resolve_default_model_prefers_gemini_when_present(monkeypatch: pytest.M
 
     monkeypatch.setenv("CASEGRAPH_MODEL", "groq/openai/gpt-oss-120b")
     assert resolve_default_model() == "groq/openai/gpt-oss-120b"
+
+
+def test_resolve_default_model_supports_all_bedrock_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_api_key(monkeypatch)
+    for var in (
+        "GEMINI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "GROQ_API_KEY",
+        "BEDROCK_MANTLE_API_KEY",
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "CASEGRAPH_MODEL",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr("casegraph.config.dotenv_values", lambda *_a, **_kw: {})
+
+    monkeypatch.setenv("BEDROCK_MANTLE_API_KEY", "mantle-tok")
+    assert resolve_default_model() == "bedrock_mantle/qwen.qwen3-next-80b-a3b-instruct"
+    monkeypatch.delenv("BEDROCK_MANTLE_API_KEY", raising=False)
+
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "bearer-tok")
+    assert resolve_default_model() == "bedrock/amazon.nova-lite-v1:0"
+    monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
+
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIA_TEST")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "SECRET_TEST")
+    assert resolve_default_model() == "bedrock/amazon.nova-lite-v1:0"

@@ -87,10 +87,15 @@ def append_ledger_entry(
         for s in systems
     )
     outcome_bits = []
+    if meta.get("incomplete") or int(meta.get("failed_count") or 0) > 0:
+        outcome_bits.append(f"INCOMPLETE (failed={int(meta.get('failed_count') or 0)})")
     if meta.get("non_default"):
         outcome_bits.append("NOT RESULTS")
     if acc_parts:
         outcome_bits.append("Acc[" + " ".join(acc_parts) + "]")
+    api_usage = meta.get("api_usage")
+    if isinstance(api_usage, dict) and "api_cost_usd" in api_usage:
+        cost_total = float(api_usage.get("api_cost_usd") or 0.0)
     outcome_bits.append(f"cost=${cost_total:.4f}")
     if meta.get("rerun_reason"):
         outcome_bits.append(f"rerun={meta['rerun_reason']}")

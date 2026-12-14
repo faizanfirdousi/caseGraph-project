@@ -7,28 +7,28 @@ rrf_k: 60
 chunk_size: 512
 chunk_overlap: 64
 bfs_depth: 2
-answerability_enabled: true
+answerability_enabled: false
 passage_header: true  # publisher + published_at + document_id
 
 # Explicit component modes (G1: no silent fallbacks; stub/hashing/regex require --allow-stub)
 answer_mode: "llm"                    # llm | stub
-embedder: "text-embedding-3-small"    # <model name> | hashing
+embedder: "local/BAAI/bge-base-en-v1.5"    # local/<fastembed model> | <provider model> | hashing
 extraction_mode: "llm"                # llm | regex
 
 answer:
   mode: "llm"                         # llm | stub
-  model: "gpt-4o-mini"                # pin before freeze; temperature always 0
+  model: "bedrock_mantle/qwen.qwen3-next-80b-a3b-instruct"  # pin before freeze; temperature always 0
   temperature: 0
   prompt_version: "answer-v2"
 
 extraction:
   mode: "llm"                         # llm | regex
-  model: "gpt-4o-mini"
+  model: "bedrock_mantle/qwen.qwen3-next-80b-a3b-instruct"
   prompt_version: "extract-v1"
-  concurrency: 6
+  concurrency: 3
 
 embedding:
-  model: "text-embedding-3-small"     # <model name> | hashing
+  model: "local/BAAI/bge-base-en-v1.5"  # open-source, CPU via fastembed: free + reproducible
 
 splits:
   path: eval/data/splits.json
@@ -43,10 +43,11 @@ systems:
   - D  # Graph
   - E  # Hybrid A+B (RRF)
   - F  # Hybrid B+D (RRF)
+  - G  # CaseGraph product: BM25+graph fusion + graph facts (same budget)
 
 store:
-  # Embedded Kuzu for both deployed demo and benchmark (unless HydraDB required).
-  backend: kuzu
+  # HydraDB is the graph DB for the benchmark and the product (Kuzu kept only as a dev fallback).
+  backend: hydradb
   uri: "bolt://127.0.0.1:7687"
   auth_env: HYDRADB_TOKEN
   namespace: casegraph
@@ -54,7 +55,7 @@ store:
   # Embedded KuzuStore buffer pool (MB) for normal queries; full builds pass --buffer-mb.
   kuzu_buffer_mb: 512
   # source_version -> version_id map written by `make build-graph`; read by system D/F.
-  source_map: data/graphs/source_map.json
+  source_map: data/graphs/source_map.hydradb.json
   # Entity resolution. "default" is SelfGraph's native resolver AND takes the indexed
   # fast path (entities_matching); "exact" (resolver=None) forces a full entity scan
   # per insert, which is O(n^2) on large builds. None = SDK preset.

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -30,7 +32,7 @@ class DiskCache:
 
     def set(self, key: str, response: Any, *, model: str | None = None) -> None:
         path = self._path(key)
-        path.write_text(
+        payload = (
             json.dumps(
                 {
                     "cache_key": key,
@@ -43,3 +45,14 @@ class DiskCache:
             )
             + "\n"
         )
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{key}.", suffix=".tmp", dir=self.root)
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise

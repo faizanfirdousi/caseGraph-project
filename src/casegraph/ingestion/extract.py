@@ -166,7 +166,11 @@ class LitellmJSONClient:
         import litellm
 
         require_api_key(f"LitellmJSONClient ({self.model})", model=self.model)
-        extra: dict[str, Any] = {"drop_params": True} if self.model.startswith("gemini/") else {}
+        extra: dict[str, Any] = (
+            {"drop_params": True}
+            if self.model.startswith(("gemini/", "bedrock/", "bedrock_mantle/"))
+            else {}
+        )
         call_max_tokens = self.max_tokens
         last_exc: Exception | None = None
         for attempt in range(1, self.max_attempts + 1):

@@ -37,13 +37,15 @@ def _fmt_scalar(value: float | None, digits: int = 3) -> str:
     return f"{value:.{digits}f}"
 
 
-def _table(systems: list[str], aggregates: dict[str, dict]) -> list[str]:
+def _table(systems: list[str], aggregates: dict[str, dict], *, show_failed: bool = False) -> list[str]:
+    failed_hdr = " Failed |" if show_failed else ""
+    failed_sep = " --- |" if show_failed else ""
     header = (
         "| System | "
         + " | ".join(label for _, label in METRIC_COLUMNS)
-        + " | Citations | Abst.% | Null-R | Null-P |"
+        + f" | Citations | Abst.% | Null-R | Null-P |{failed_hdr}"
     )
-    sep = "| --- | " + " | ".join("---" for _ in METRIC_COLUMNS) + " | --- | --- | --- | --- |"
+    sep = "| --- | " + " | ".join("---" for _ in METRIC_COLUMNS) + f" | --- | --- | --- | --- |{failed_sep}"
     lines = [header, sep]
     for system in systems:
         agg = aggregates.get(system)
@@ -55,6 +57,8 @@ def _table(systems: list[str], aggregates: dict[str, dict]) -> list[str]:
         cells.append(f"{abst * 100:.1f}%" if abst is not None and not _nan(abst) else "—")
         cells.append(_fmt_scalar(agg.get("null_recall")))
         cells.append(_fmt_scalar(agg.get("null_precision")))
+        if show_failed:
+            cells.append(_fmt_scalar(agg.get("failed_count", 0), 0))
         lines.append(f"| {system} | " + " | ".join(cells) + " |")
     return lines
 
@@ -65,7 +69,11 @@ def render_report(data: dict) -> str:
     lines: list[str] = []
     lines.append(f"# CaseGraph evaluation report — split `{meta['split']}`")
     lines.append("")
-    lines.append(f"- Run: `{meta['run_id']}`  ·  created {meta['created_at']}")
+    failed_count = int(meta.get("failed_count") or 0)
+    run_status = meta.get("run_status") or ("incomplete" if failed_count > 0 else "completed")
+    lines.append(
+        f"- Run: `{meta['run_id']}`  ·  status: `{run_status}`  ·  created {meta['created_at']}"
+    )
     lines.append(
         f"- Systems: {', '.join(systems)}  ·  questions: {meta['n_questions']}"
         f"  ·  pack_k: {meta.get('pack_k', 5)}"
@@ -77,6 +85,16 @@ def render_report(data: dict) -> str:
         f"- Extraction: `{meta.get('extraction', '?')}`  ·  answerer: `{meta.get('answer_mode', '?')}`"
         f"  ·  answer model: `{meta.get('model', '?')}`  ·  embedder: `{meta.get('embedder', '?')}`"
     )
+    api_usage = meta.get("api_usage")
+    if isinstance(api_usage, dict):
+        lines.append(
+            f"- API usage: attempts={api_usage.get('api_attempts', 0)}"
+            f"  ·  succeeded={api_usage.get('api_successes', 0)}"
+            f"  ·  failed_attempts={api_usage.get('api_failures', 0)}"
+            f"  ·  cache_hits={api_usage.get('cache_hits', 0)}"
+            f"  ·  question_errors={failed_count}"
+            f"  ·  api_cost=${float(api_usage.get('api_cost_usd', 0.0)):.5f}"
+        )
     git_label = meta.get("git_sha") or "n/a"
     if meta.get("git_sha") and meta.get("git_dirty"):
         git_label += "-dirty"
@@ -87,6 +105,13 @@ def render_report(data: dict) -> str:
     if meta.get("rerun_reason"):
         lines.append(f"- Rerun reason: `{meta['rerun_reason']}`")
     lines.append("")
+    if failed_count > 0:
+        lines.append(
+            f"> **INCOMPLETE RUN ({failed_count} failed question evaluation(s)).** "
+            "API errors exhausted retries and are recorded explicitly with `status=\"error\"` "
+            "(`abstained=0`, `correct=0`); they are never counted as abstentions."
+        )
+        lines.append("")
     non_default = meta.get("non_default") or []
     if non_default:
         lines.append(
@@ -103,12 +128,13 @@ def render_report(data: dict) -> str:
     )
     lines.append("")
 
+    show_failed = failed_count > 0
     lines.append("## Overall (macro-average across the four query types)")
     lines.append("")
     lines.append("Values are the mean of the four per-type means; the 95% interval is a pooled bootstrap")
     lines.append("over per-question values and is shown for reference.")
     lines.append("")
-    lines.extend(_table(systems, data["overall"]))
+    lines.extend(_table(systems, data["overall"], show_failed=show_failed))
     lines.append("")
 
     diagnostics = data.get("diagnostics") or {}
@@ -116,7 +142,7 @@ def render_report(data: dict) -> str:
     if diag_names:
         lines.append("## Diagnostics (diagnostic, not a system — excluded from rankings)")
         lines.append("")
-        lines.extend(_table(diag_names, diagnostics["overall"]))
+        lines.extend(_table(diag_names, diagnostics["overall"], show_failed=show_failed))
         lines.append("")
 
     for qtype, aggregates in data["by_type"].items():
@@ -130,7 +156,21 @@ def render_report(data: dict) -> str:
                 label = f"{dname} (diagnostic)"
                 merged[label] = diag_type[dname]
                 labels.append(label)
-        lines.extend(_table(labels, merged))
+        lines.extend(_table(labels, merged, show_failed=show_failed))
+        lines.append("")
+
+    failures = meta.get("failures") or []
+    if failures:
+        lines.append("## Failures (API errors after bounded retries)")
+        lines.append("")
+        lines.append("| Query ID | System | Attempts | Error |")
+        lines.append("| --- | --- | --- | --- |")
+        for item in failures:
+            err_text = str(item.get("error") or "").replace("|", "\\|").replace("\n", " ")
+            lines.append(
+                f"| {item.get('query_id', '?')} | {item.get('system', '?')} | "
+                f"{item.get('attempts', '?')} | {err_text} |"
+            )
         lines.append("")
 
     comparisons = data.get("comparisons") or []
