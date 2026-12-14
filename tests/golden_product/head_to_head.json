@@ -1,0 +1,83 @@
+{
+  "description": "Product head-to-head golden set for the FICTIONAL Port Meridian fixture. Questions only — no article text is stored here; the corpus is regenerated from data/incident/manifest.json by the product path under test.",
+  "corpus": "incident",
+  "questions": [
+    {
+      "id": "fact-crane",
+      "category": "fact",
+      "question": "Which gantry crane collapsed at Port Meridian?",
+      "expect_status": "supported"
+    },
+    {
+      "id": "fact-berth",
+      "category": "fact",
+      "question": "At which berth did the Gantry Crane 4 collapse occur?",
+      "expect_status": "supported"
+    },
+    {
+      "id": "fact-cause",
+      "category": "fact",
+      "question": "What did Harbour Police identify as the preliminary cause of the collapse?",
+      "expect_status": "supported"
+    },
+    {
+      "id": "synthesis-investigation",
+      "category": "synthesis",
+      "question": "Which organisations are involved in the post-collapse investigation and surveying?",
+      "expect_status": "partially_supported"
+    },
+    {
+      "id": "synthesis-status",
+      "category": "synthesis",
+      "question": "Summarise what is currently known about the collapse and the present state of Berth 7.",
+      "expect_status": "partially_supported"
+    },
+    {
+      "id": "conflict-container-count",
+      "category": "conflict",
+      "question": "How many shipping containers were damaged at Berth 7?",
+      "expect_status": "partially_supported",
+      "conflict_terms": ["14", "23", "19"]
+    },
+    {
+      "id": "conflict-hazardous-cargo",
+      "category": "conflict",
+      "question": "Was there hazardous cargo present at Berth 7?",
+      "expect_status": "partially_supported",
+      "conflict_terms": ["hazardous cargo", "solvent"]
+    },
+    {
+      "id": "conflict-collapse-cause",
+      "category": "conflict",
+      "question": "What conflicting causes were reported for the Gantry Crane 4 collapse?",
+      "expect_status": "partially_supported",
+      "conflict_terms": ["winch brake", "crosswind"]
+    },
+    {
+      "id": "change-container-count",
+      "category": "change_over_time",
+      "question": "How did the reported number of damaged shipping containers change over time?",
+      "expect_status": "partially_supported",
+      "conflict_terms": ["14", "19"]
+    },
+    {
+      "id": "change-collapse-time",
+      "category": "change_over_time",
+      "question": "How did the reported collapse timestamp differ between the port authority and the union?",
+      "expect_status": "partially_supported",
+      "conflict_terms": ["06:15", "07:40"]
+    },
+    {
+      "id": "source-meta-correction",
+      "category": "source_meta",
+      "question": "Which publisher issued the correction to the Berth 7 container count?",
+      "expect_status": "supported"
+    },
+    {
+      "id": "source-meta-insurer",
+      "category": "source_meta",
+      "question": "Which insurer confirmed that Berth 7 remains closed?",
+      "expect_status": "supported"
+    }
+  ]
+}

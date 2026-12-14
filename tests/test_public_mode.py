@@ -116,3 +116,34 @@ async def test_public_mode_env_toggle_and_writes_when_off(
     finally:
         await ws.gateway.__aexit__(None, None, None)
         ws.store.close()
+
+
+def test_public_mode_refuses_stub_answer_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    # CASEGRAPH_DEMO_MODE=stub would serve extractive placeholders: fatal in public mode.
+    monkeypatch.setenv("CASEGRAPH_DEMO_MODE", "stub")
+    with pytest.raises(RuntimeError, match="answer_mode=llm"):
+        create_app(public_mode=True)
+
+
+def test_public_mode_refuses_without_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("CASEGRAPH_DEMO_MODE", raising=False)
+    monkeypatch.setattr("casegraph.api.main.has_any_api_key", lambda: False)
+    with pytest.raises(RuntimeError, match="API key"):
+        create_app(public_mode=True)
+
+
+def test_public_mode_starts_with_llm_and_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("CASEGRAPH_DEMO_MODE", raising=False)
+    monkeypatch.setattr("casegraph.api.main.has_any_api_key", lambda: True)
+    assert create_app(public_mode=True) is not None
+
+
+async def test_public_mode_allows_injected_llm_state(tmp_path: Path) -> None:
+    # An injected llm-mode answerer carries its own mode, so no key lookup is required.
+    ws = await _make_test_state(tmp_path)
+    try:
+        assert create_app(state=ws, public_mode=True) is not None
+    finally:
+        await ws.gateway.__aexit__(None, None, None)
+        ws.store.close()
+

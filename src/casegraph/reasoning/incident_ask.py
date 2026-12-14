@@ -176,6 +176,7 @@ async def ask_incident(
         return {
             "answer": "Insufficient information.",
             "status": "insufficient",
+            "answer_mode": answerer.mode,
             "claims": [],
             "rejected_claims": [],
             "graph_path": [],
@@ -275,6 +276,12 @@ async def ask_incident(
     if gate_report.insufficient and final_status == "supported":
         final_status = "partially_supported" if verified.ok_claims else "insufficient"
 
+    # Stub mode is an extractive placeholder, not a model answer: it must never
+    # report "supported" (the UI also hides the VERIFIED QUOTE label for stubs).
+    answer_mode = answerer.mode
+    if answer_mode != "llm" and final_status == "supported":
+        final_status = "partially_supported" if verified.ok_claims else "insufficient"
+
     # Enrich verified claims with version_id and character spans for UI document reader jumping
     doc_versions: dict[str, tuple[str, str]] = {}
     for p in packed.passages:
@@ -345,6 +352,7 @@ async def ask_incident(
     return {
         "answer": final_answer,
         "status": final_status,
+        "answer_mode": answer_mode,
         "claims": enriched_claims,
         "rejected_claims": [
             {"text": rc.text, "document_id": rc.document_id, "quote": rc.quote, "reason": reason}

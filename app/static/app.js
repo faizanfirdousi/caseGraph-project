@@ -410,12 +410,14 @@ async function runAsk() {
     return;
   }
   const sig = data.confidence_signals || {};
+  const isStub = (data.answer_mode || "llm") !== "llm";
   const claimsNodes = (data.claims || []).map(c =>
     el("div", { className: "quote-box" }, [
       el("div", { className: "row", style: { justifyContent: "space-between" } }, [
         el("div", { className: "meta" }, [
           `${String(c.document_id || "").slice(0, 12)} · ${c.published_at || "?"} · `,
-          el("strong", { style: { color: "var(--ok)" } }, "VERIFIED QUOTE"),
+          el("strong", { style: { color: isStub ? "var(--warn)" : "var(--ok)" } },
+            isStub ? "STUB QUOTE (UNVERIFIED)" : "VERIFIED QUOTE"),
         ]),
         c.version_id
           ? el("button", {
@@ -430,7 +432,8 @@ async function runAsk() {
     ])
   );
   if (!claimsNodes.length) {
-    claimsNodes.push(el("div", { className: "meta", style: { marginTop: "8px" } }, "No verified quotes emitted."));
+    claimsNodes.push(el("div", { className: "meta", style: { marginTop: "8px" } },
+      isStub ? "No quotes emitted (stub mode)." : "No verified quotes emitted."));
   }
 
   const unknownsNode = (data.unknowns || []).length
@@ -453,10 +456,19 @@ async function runAsk() {
     ? `Retrieved ${sig.source?.articles ?? 0} article(s) (${sig.source?.independent_clusters ?? 0} independent source cluster(s))`
     : ((data.independence || {}).badge || "");
 
+  const stubBanner = isStub
+    ? el("div", { className: "stub-banner" },
+        "STUB: no LLM — answers are extractive placeholders, not model output. Quotes below are NOT model-verified.")
+    : null;
+  const statusBadge = isStub
+    ? el("span", { className: "badge stub" }, "STUB: no LLM")
+    : el("span", { className: `badge ${data.status || ""}` }, data.status || "");
+
   box.replaceChildren(
     el("div", { className: "card" }, [
+      stubBanner,
       el("div", { className: "row", style: { justifyContent: "space-between" } }, [
-        el("span", { className: `badge ${data.status || ""}` }, data.status || ""),
+        statusBadge,
         el("span", { className: "badge indep" }, indepBadgeText),
       ]),
       el("h2", { style: { margin: "12px 0 6px" } }, data.answer || ""),
@@ -467,7 +479,10 @@ async function runAsk() {
         el("div", { className: "signal" }, [el("strong", null, "Quote Support"), `${sig.support?.verified_claims ?? 0} verified / ${sig.support?.rejected_claims ?? 0} rejected`]),
       ]),
       brokenNode,
-      el("div", null, [el("strong", null, "Verified Citations"), ...claimsNodes]),
+      el("div", null, [
+        el("strong", null, isStub ? "Extracted Passages (stub, unverified)" : "Verified Citations"),
+        ...claimsNodes,
+      ]),
       unknownsNode,
     ])
   );

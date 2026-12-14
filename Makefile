@@ -3,7 +3,7 @@ PIP ?= .venv/bin/pip
 SPLIT ?= dev
 SYSTEMS ?= A,B,C,D,E,F
 
-.PHONY: install hydradb-up hydradb-down gate0 ingest build-graph graph eval eval-fast test lint verify check-frozen
+.PHONY: install hydradb-up hydradb-down gate0 ingest build-graph graph eval eval-fast test lint verify check-frozen product-eval
 
 install:
 	$(PIP) install -e ".[dev]"
@@ -44,3 +44,7 @@ check-frozen:
 
 verify: lint test check-frozen
 	@echo "verify: lint + tests + freeze tripwire all green."
+
+# Opt-in live head-to-head eval (requires an LLM key; writes results/product_eval/).
+product-eval:
+	$(PYTHON) scripts/product_eval.py --golden tests/golden_product/head_to_head.json

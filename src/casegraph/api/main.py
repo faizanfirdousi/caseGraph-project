@@ -107,6 +107,39 @@ def public_mode_enabled() -> bool:
     }
 
 
+def _public_answer_mode(explicit_mode: str | None) -> str:
+    """Resolved answer mode for the public-mode precondition (explicit > CASEGRAPH_DEMO_MODE)."""
+    if explicit_mode is not None:
+        return explicit_mode
+    if os.environ.get("CASEGRAPH_DEMO_MODE", "").strip().lower() == "stub":
+        return "stub"
+    return "llm"
+
+
+def enforce_public_mode_preconditions(
+    *, public: bool, explicit_answer_mode: str | None = None
+) -> None:
+    """Refuse to start a public (deployed) server unless answers come from a live LLM.
+
+    CASEGRAPH_PUBLIC_MODE is the submission posture, so every answer must be a real
+    model answer: stub/extractive mode is refused, and when the app boots its own
+    answerer a provider API key must be present. An explicitly injected answerer
+    (tests / embedding) carries its own mode, so no key lookup is attempted for it.
+    """
+    if not public:
+        return
+    mode = _public_answer_mode(explicit_answer_mode)
+    if mode != "llm":
+        raise RuntimeError(
+            "CASEGRAPH_PUBLIC_MODE=true requires answer_mode=llm; "
+            f"refusing to start with answer_mode={mode!r} (unset CASEGRAPH_DEMO_MODE=stub)."
+        )
+    if explicit_answer_mode is None and not has_any_api_key():
+        raise RuntimeError(
+            "CASEGRAPH_PUBLIC_MODE=true requires an LLM API key; none found. Refusing to start."
+        )
+
+
 def _matched_route_path(app: FastAPI, scope: Any) -> str | None:
     """Path template of the route matching ``scope`` (routing runs after http middleware)."""
     for route in app.routes:
@@ -634,6 +667,8 @@ def create_app(
     fetch_limiter = SlidingWindowRateLimiter(max_requests=fetch_rate_limit, window_seconds=60.0)
     ask_limiter = SlidingWindowRateLimiter(max_requests=ask_rate_limit, window_seconds=60.0)
     public = public_mode_enabled() if public_mode is None else bool(public_mode)
+    explicit_answer_mode = state.answerer.mode if state is not None else None
+    enforce_public_mode_preconditions(public=public, explicit_answer_mode=explicit_answer_mode)
 
     if public:
         @app.middleware("http")
