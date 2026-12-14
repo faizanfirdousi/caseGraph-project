@@ -1,0 +1,60 @@
+{
+  "run_id": "20261214T213812-test",
+  "run_status": "completed",
+  "incomplete": false,
+  "split": "test",
+  "systems": [
+    "A",
+    "B",
+    "C",
+    "D",
+    "E",
+    "F",
+    "G",
+    "H"
+  ],
+  "diagnostics": [
+    "ALWAYS-ABSTAIN",
+    "ORACLE"
+  ],
+  "pack_k": 5,
+  "n_questions": 400,
+  "backend": "hydradb",
+  "graph": "bolt://127.0.0.1:7687 (ns=casegraph)",
+  "source_map": "data/graphs/source_map.hydradb.json",
+  "source_map_hash": "bbf71f04c20e5154",
+  "extraction": "llm",
+  "graph_build": {
+    "backend": "hydradb",
+    "documents": 609,
+    "extraction": "llm",
+    "graph": "bolt://127.0.0.1:7687 (ns=casegraph)",
+    "source_check_missing": 0,
+    "sources": 609
+  },
+  "answer_mode": "llm",
+  "embedder": "local/BAAI/bge-base-en-v1.5",
+  "model": "bedrock_mantle/qwen.qwen3-next-80b-a3b-instruct",
+  "config_hash": "e8b35c8fbd9f41b7",
+  "git_sha": "164b099",
+  "git_dirty": false,
+  "purpose": "held-out test run, freeze-v1",
+  "rerun_reason": null,
+  "created_at": "2026-12-14T23:13:13+00:00",
+  "source_check": {
+    "expected": 609,
+    "missing": 0,
+    "extra": 0
+  },
+  "non_default": [],
+  "failed_count": 0,
+  "failures": [],
+  "api_usage": {
+    "api_attempts": 3506,
+    "api_successes": 3453,
+    "api_failures": 53,
+    "cache_hits": 147,
+    "api_cost_usd": 3.11154568,
+    "total_cost_usd": 3.23209328
+  }
+}
