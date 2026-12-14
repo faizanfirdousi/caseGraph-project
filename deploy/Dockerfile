@@ -27,6 +27,8 @@ COPY deploy/start.sh /app/start.sh
 
 ENV CASEGRAPH_BACKEND=hydradb \
     CASEGRAPH_PUBLIC_MODE=true \
+    CASEGRAPH_INGEST_ENABLED=true \
+    CASEGRAPH_DEFAULT_SPEND_CAP_USD=5 \
     CASEGRAPH_STATIC_DIR=/app/app/static \
     CASEGRAPH_WORKSPACES_DIR=/app/data/workspaces \
     CASEGRAPH_REGISTRY_PATH=/app/data/workspaces/registry.sqlite \

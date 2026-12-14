@@ -105,15 +105,15 @@ async function loadWorkspaceScope() {
   if (!currentWsId) return;
   const h = await (await fetch("/healthz")).json();
   ingestIsEnabled = Boolean(h.ingest_enabled);
-  // Public demo: read-only. Hide actions the server would refuse (403) and say so.
-  ["new-ws-btn", "archive-ws-btn"].forEach(id => {
-    const b = document.getElementById(id);
-    if (b) b.classList.toggle("hidden", Boolean(h.public_mode));
-  });
+  // Self-serve: starting a case needs ingest on; archive/delete stays blocked in public mode.
+  const newWsBtn = document.getElementById("new-ws-btn");
+  if (newWsBtn) newWsBtn.classList.toggle("hidden", !ingestIsEnabled);
+  const archiveWsBtn = document.getElementById("archive-ws-btn");
+  if (archiveWsBtn) archiveWsBtn.classList.toggle("hidden", Boolean(h.public_mode));
   const backendBadge = document.getElementById("backend-badge");
   if (backendBadge) {
     backendBadge.textContent = `Graph DB: ${h.backend === "hydradb" ? "HydraDB" : h.backend}`
-      + (h.public_mode ? " · read-only public demo" : "");
+      + (h.public_mode ? " · public demo" : "");
   }
   document.getElementById("ingest-disabled-note").classList.toggle("hidden", ingestIsEnabled);
   ["open-ingest-btn", "load-sample-btn", "docs-add-btn", "cta-paste-btn", "cta-upload-btn", "cta-sample-btn"].forEach(id => {

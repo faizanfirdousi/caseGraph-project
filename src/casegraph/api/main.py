@@ -110,12 +110,28 @@ DEFAULT_MANIFEST = Path(os.environ.get("CASEGRAPH_MANIFEST", "data/incident/mani
 DEFAULT_SEED_FILE = Path(os.environ.get("CASEGRAPH_SEED_EXTRACTIONS", "data/incident/seed_extractions.json"))
 DEFAULT_WORKSPACE = Path(os.environ.get("CASEGRAPH_WORKSPACE_DIR", "data/workspace_fictional"))
 
-# --- Public (read-only, rate-limited) mode ----------------------------------
+# --- Public (rate-limited) mode ---------------------------------------------
 
 STATE_CHANGING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
-# State-changing POST endpoints that remain enabled in public mode (read-only asks).
-PUBLIC_MODE_POST_ALLOW = frozenset({"/ask", "/workspaces/{workspace_id}/ask"})
+# State-changing POST routes that remain enabled in public mode: read-only asks plus the
+# self-serve flow that lets a visitor start their own case and upload documents. The
+# ingest routes keep their own caps (50 articles / 200 KB body / 5 MB upload, spend cap)
+# and the fetch/ask routes keep their rate limits, so opening these does not remove
+# abuse protection. Everything else (archive, delete, patch, review writes) stays blocked.
+PUBLIC_MODE_POST_ALLOW = frozenset(
+    {
+        "/ask",
+        "/workspaces/{workspace_id}/ask",
+        "/workspaces",
+        "/workspaces/sample",
+        "/workspaces/{workspace_id}/ingest/fetch",
+        "/workspaces/{workspace_id}/ingest/preview",
+        "/workspaces/{workspace_id}/ingest",
+        "/workspaces/{workspace_id}/jobs/{job_id}/cancel",
+        "/workspaces/{workspace_id}/jobs/{job_id}/retry",
+    }
+)
 
 
 def public_mode_enabled() -> bool:
@@ -126,6 +142,21 @@ def public_mode_enabled() -> bool:
         "yes",
         "on",
     }
+
+
+def default_spend_cap_usd() -> float | None:
+    """Per-case spend cap applied when a caller does not set one (None = uncapped).
+
+    Public deploys set CASEGRAPH_DEFAULT_SPEND_CAP_USD so a visitor uploading documents
+    cannot burn unbounded LLM credit on one case.
+    """
+    raw = os.environ.get("CASEGRAPH_DEFAULT_SPEND_CAP_USD", "").strip()
+    if not raw:
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        return None
 
 
 def _public_answer_mode(explicit_mode: str | None) -> str:
@@ -694,8 +725,9 @@ def create_app(
     if public:
         @app.middleware("http")
         async def public_mode_middleware(request: Request, call_next: Any) -> Any:
-            # Read-only public server: reject every state-changing route except the
-            # allow-listed read-only asks. Routing has not run yet, so match manually.
+            # Public server: reject every state-changing route except the allow-listed
+            # asks and the self-serve case-create/upload flow. Routing has not run yet,
+            # so match manually.
             if request.method in STATE_CHANGING_METHODS:
                 template = _matched_route_path(app, request.scope)
                 if template not in PUBLIC_MODE_POST_ALLOW:
@@ -703,8 +735,8 @@ def create_app(
                         status_code=403,
                         content={
                             "detail": (
-                                "This server is read-only (CASEGRAPH_PUBLIC_MODE): "
-                                "state-changing routes are disabled."
+                                "This route is disabled (CASEGRAPH_PUBLIC_MODE): "
+                                "state-changing routes are not open on this server."
                             )
                         },
                     )
@@ -777,7 +809,9 @@ def create_app(
                 slug=req.slug,
                 description=req.description,
                 profile=req.profile,
-                spend_cap_usd=req.spend_cap_usd,
+                spend_cap_usd=(
+                    req.spend_cap_usd if req.spend_cap_usd is not None else default_spend_cap_usd()
+                ),
             )
             return meta.to_dict()
         except Exception as exc:
@@ -801,6 +835,7 @@ def create_app(
                 notice=str(
                     manifest.get("label") or "FICTIONAL INCIDENT WORKSPACE — SYNTHETIC DATA ONLY"
                 ),
+                spend_cap_usd=default_spend_cap_usd(),
             )
             async with mgr.lease(meta.workspace_id) as ws:
                 job_id = enqueue_ingest_job(mgr, ws, articles)

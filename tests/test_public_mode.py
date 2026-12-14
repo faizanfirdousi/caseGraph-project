@@ -1,8 +1,10 @@
-"""Public (read-only) mode: state-changing routes return 403; /ask stays live but rate-limited.
+"""Public mode: allow-listed routes (asks + self-serve case create/upload) stay live;
+every other state-changing route returns 403. `/ask` is rate-limited.
 
-`CASEGRAPH_PUBLIC_MODE=true` is the deployed submission posture: users may read and
-ask, but nothing that mutates state is reachable. The block set is enumerated from the
-app's own route table, so a newly added state-changing route is covered automatically.
+`CASEGRAPH_PUBLIC_MODE=true` is the deployed submission posture: users may read, ask,
+start their own case, and upload documents. Everything else that mutates state is
+unreachable. The block set is enumerated from the app's own route table, so a newly
+added state-changing route is covered automatically.
 """
 
 from __future__ import annotations
@@ -44,7 +46,7 @@ async def test_public_mode_blocks_every_state_changing_route(tmp_path: Path) -> 
     try:
         routes = _state_changing_routes(app)
         all_paths = {getattr(r, "path", "") for r in app.routes}
-        # The read-only asks we exempt must actually exist as routes.
+        # The routes we exempt (asks + self-serve create/upload) must actually exist.
         assert PUBLIC_MODE_POST_ALLOW <= all_paths
         with TestClient(app) as client:
             blocked: set[str] = set()
@@ -100,7 +102,17 @@ async def test_public_mode_env_toggle_and_writes_when_off(
         monkeypatch.setenv("CASEGRAPH_PUBLIC_MODE", "true")
         assert public_mode_enabled() is True
         with TestClient(create_app(state=ws)) as client:
-            assert client.post("/workspaces", json={"name": "Blocked"}).status_code == 403
+            # Self-serve case creation is reachable in public mode...
+            created = client.post("/workspaces", json={"name": "Public case"})
+            assert created.status_code == 201
+            # ...but other writes (e.g. review submission) stay blocked.
+            discs = client.get("/discrepancies").json()["discrepancies"]
+            did = discs[0]["discrepancy_id"]
+            rev = client.post(
+                f"/discrepancies/{did}/reviews",
+                json={"status": "confirmed", "note": "no"},
+            )
+            assert rev.status_code == 403
 
         # Off: state-changing routes reach their handlers again.
         monkeypatch.delenv("CASEGRAPH_PUBLIC_MODE", raising=False)
@@ -113,6 +125,30 @@ async def test_public_mode_env_toggle_and_writes_when_off(
                 json={"status": "confirmed", "note": "ok"},
             )
             assert rev.status_code == 200
+    finally:
+        await ws.gateway.__aexit__(None, None, None)
+        ws.store.close()
+
+
+async def test_public_mode_applies_default_spend_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = await _make_test_state(tmp_path)
+    monkeypatch.setenv("CASEGRAPH_PUBLIC_MODE", "true")
+    monkeypatch.setenv("CASEGRAPH_DEFAULT_SPEND_CAP_USD", "5")
+    try:
+        with TestClient(create_app(state=ws)) as client:
+            created = client.post("/workspaces", json={"name": "Capped case"})
+            assert created.status_code == 201
+            assert created.json()["spend_cap_usd"] == 5.0
+
+        # An explicit request cap still wins; with no env default, cases stay uncapped.
+        monkeypatch.delenv("CASEGRAPH_DEFAULT_SPEND_CAP_USD", raising=False)
+        with TestClient(create_app(state=ws)) as client:
+            explicit = client.post("/workspaces", json={"name": "Explicit", "spend_cap_usd": 1.5})
+            assert explicit.json()["spend_cap_usd"] == 1.5
+            uncapped = client.post("/workspaces", json={"name": "Uncapped"})
+            assert uncapped.json()["spend_cap_usd"] is None
     finally:
         await ws.gateway.__aexit__(None, None, None)
         ws.store.close()
