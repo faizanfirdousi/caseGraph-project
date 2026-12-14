@@ -21,6 +21,13 @@ def answer_correct(pred: str, gold: str) -> bool:
     return normalize_answer(pred) == normalize_answer(gold)
 
 
+def official_correct(pred: str, gold: str) -> bool:
+    """MultiHop-RAG's official scorer (qa_evaluate.py ``has_intersection``), verbatim logic:
+    correct if the lowercased, whitespace-split prediction shares ANY token with the gold.
+    Lenient; reported next to the pre-registered strict exact match, never instead of it."""
+    return bool(set(pred.lower().split()).intersection(gold.lower().split()))
+
+
 @dataclass
 class RankingMetrics:
     recall_at_k: float

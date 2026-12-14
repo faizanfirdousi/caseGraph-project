@@ -6,6 +6,7 @@ import math
 
 METRIC_COLUMNS = [
     ("accuracy", "Acc"),
+    ("accuracy_official", "Acc(official)"),
     ("recall_at_5", "Recall@5"),
     ("precision_at_5", "Prec@5"),
     ("mrr", "MRR"),

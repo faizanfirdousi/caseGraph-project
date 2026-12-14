@@ -34,7 +34,7 @@ from casegraph.config import (
 )
 from casegraph.evaluation.gates import git_state, verify_test_split_gate
 from casegraph.evaluation.ledger import DEFAULT_LEDGER_PATH, append_ledger_entry
-from casegraph.evaluation.metrics import answer_correct, evidence_metrics
+from casegraph.evaluation.metrics import answer_correct, evidence_metrics, official_correct
 from casegraph.evaluation.multihop import (
     corpus_by_url,
     gold_document_ids,
@@ -74,11 +74,11 @@ PRIMARY_COMPARISONS: tuple[tuple[str, str], ...] = (
     ("D", "E"),
     ("F", "E"),
     ("C", "B"),
-    # G = the CaseGraph product pipeline (BM25+graph fusion + graph facts, same budget).
+    # G = the CaseGraph product pipeline (BM25 + HydraDB graph fusion, same budget).
     ("G", "B"),
     ("G", "E"),
     ("G", "A"),
-    # H = G without graph facts (ablation): isolates what the facts add.
+    # H = G + graph facts in the prompt (ablation; on dev the facts cost 0.03 Acc).
     ("G", "H"),
 )
 
@@ -147,6 +147,8 @@ class QueryResult:
     api_successes: int = 0
     api_failures: int = 0
     api_cost_usd: float = 0.0
+    # MultiHop-RAG's official (any-shared-token) scorer; secondary to strict `correct`.
+    correct_official: int = 0
 
 
 @dataclass
@@ -283,7 +285,8 @@ async def _answer_with_retry(
 
     for attempt in range(1, max_attempts + 1):
         try:
-            ans = answerer.answer(query, packed, system_id=system)
+            # Off the event loop so concurrent questions overlap their LLM calls.
+            ans = await asyncio.to_thread(answerer.answer, query, packed, system_id=system)
         except Exception as exc:
             stats.api_attempts += 1
             stats.api_failures += 1
@@ -412,6 +415,7 @@ def build_retrievers(
             FusionRetriever("G", [bm25, shared_graph], k=cfg.get("rrf_k", 60), key=by_document),
             capturing,
             records,
+            include_facts=False,
         )
     if "H" in systems:
         if gateway is None:
@@ -420,7 +424,7 @@ def build_retrievers(
             FusionRetriever("H", [bm25, shared_graph], k=cfg.get("rrf_k", 60), key=by_document),
             capturing,
             records,
-            include_facts=False,
+            include_facts=True,
         )
     return retrievers
 
@@ -459,6 +463,7 @@ async def _run_one(
         )
         latency_ms = (time.perf_counter() - started) * 1000.0
         correct = int(answer_correct(NULL_PHRASE, gold_answer) if gold_answer is not None else False)
+        correct_official = int(official_correct(NULL_PHRASE, gold_answer) if gold_answer is not None else False)
         metrics = evidence_metrics([], gold_docs, k=5)
         return QueryResult(
             run_id=run_id,
@@ -466,6 +471,7 @@ async def _run_one(
             system=system,
             query_type=query_type,
             correct=correct,
+        correct_official=correct_official,
             recall_at_5=metrics.recall_at_k,
             precision_at_5=metrics.precision_at_k,
             mrr=metrics.mrr,
@@ -577,6 +583,7 @@ async def _run_one(
     abstained = status == "insufficient"
     pred = NULL_PHRASE if (abstained or not answer.answer) else answer.answer
     correct = int(answer_correct(pred, gold_answer) if gold_answer is not None else False)
+    correct_official = int(official_correct(pred, gold_answer) if gold_answer is not None else False)
 
     total_attempts = max(1, call_stats.api_attempts if call_stats.api_attempts > 0 else 1)
     return QueryResult(
@@ -585,6 +592,7 @@ async def _run_one(
         system=system,
         query_type=query_type,
         correct=correct,
+        correct_official=correct_official,
         recall_at_5=metrics.recall_at_k,
         precision_at_5=metrics.precision_at_k,
         mrr=metrics.mrr,
@@ -644,6 +652,7 @@ def _agg(rows: list[QueryResult]) -> dict[str, Any]:
     return {
         "n": len(rows),
         "accuracy": _mean_ci([r.correct for r in rows]),
+        "accuracy_official": _mean_ci([r.correct_official for r in rows]),
         "recall_at_5": _mean_ci([r.recall_at_5 for r in non_null]),
         "precision_at_5": _mean_ci([r.precision_at_5 for r in non_null]),
         "mrr": _mean_ci([r.mrr for r in non_null]),
@@ -697,6 +706,7 @@ async def run(
     ledger_path: str | Path | None = DEFAULT_LEDGER_PATH,
     repo_root: str | Path = ".",
     retry_config: RetryConfig | None = None,
+    concurrency: int = 1,
 ) -> dict[str, Any]:
     load_env()
     cfg = load_config(config_path)
@@ -808,43 +818,56 @@ async def run(
         diag_rows: list[QueryResult] = []
         api_usage = AnswerCallStats()
         active_retry = retry_config or RetryConfig()
-        for query_id, question in selected:
-            for system in systems:
-                rows.append(
-                    await _run_one(
-                        run_id=run_id,
-                        query_id=query_id,
-                        question=question,
-                        system=system,
-                        retriever=retrievers[system],
-                        answerer=answerer,
-                        gate=gate,
-                        cfg=cfg,
-                        by_url=by_url,
-                        known_document_ids=known_document_ids,
-                        origin_map=origin_map,
-                        retry_cfg=active_retry,
-                        api_usage=api_usage,
+        sem = asyncio.Semaphore(max(1, concurrency))
+
+        async def _one_question(query_id: str, question: dict[str, Any]) -> tuple[list[QueryResult], list[QueryResult]]:
+            # Systems for one question stay sequential (so F/G reuse D's cached traversal);
+            # questions run concurrently up to `concurrency`.
+            async with sem:
+                q_rows: list[QueryResult] = []
+                q_diag: list[QueryResult] = []
+                for system in systems:
+                    q_rows.append(
+                        await _run_one(
+                            run_id=run_id,
+                            query_id=query_id,
+                            question=question,
+                            system=system,
+                            retriever=retrievers[system],
+                            answerer=answerer,
+                            gate=gate,
+                            cfg=cfg,
+                            by_url=by_url,
+                            known_document_ids=known_document_ids,
+                            origin_map=origin_map,
+                            retry_cfg=active_retry,
+                            api_usage=api_usage,
+                        )
                     )
-                )
-            for dname in diag_names:
-                diag_rows.append(
-                    await _run_one(
-                        run_id=run_id,
-                        query_id=query_id,
-                        question=question,
-                        system=dname,
-                        retriever=oracle if dname == DIAGNOSTIC_ORACLE else None,
-                        answerer=answerer,
-                        gate=gate,
-                        cfg=cfg,
-                        by_url=by_url,
-                        known_document_ids=known_document_ids,
-                        origin_map=origin_map,
-                        retry_cfg=active_retry,
-                        api_usage=api_usage,
+                for dname in diag_names:
+                    q_diag.append(
+                        await _run_one(
+                            run_id=run_id,
+                            query_id=query_id,
+                            question=question,
+                            system=dname,
+                            retriever=oracle if dname == DIAGNOSTIC_ORACLE else None,
+                            answerer=answerer,
+                            gate=gate,
+                            cfg=cfg,
+                            by_url=by_url,
+                            known_document_ids=known_document_ids,
+                            origin_map=origin_map,
+                            retry_cfg=active_retry,
+                            api_usage=api_usage,
+                        )
                     )
-                )
+                return q_rows, q_diag
+
+        # gather preserves input order, so rows stay in question order.
+        for q_rows, q_diag in await asyncio.gather(*(_one_question(q, qq) for q, qq in selected)):
+            rows.extend(q_rows)
+            diag_rows.extend(q_diag)
     finally:
         if gateway is not None:
             await gateway.__aexit__(None, None, None)
@@ -1044,6 +1067,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--split", default="dev", choices=["dev", "test", "fast"])
     parser.add_argument("--systems", default=None, help="comma-separated, e.g. A,B,C,E")
     parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument("--concurrency", type=int, default=1, help="questions answered in parallel")
     parser.add_argument("--output", default=None)
     parser.add_argument("--reindex", action="store_true")
     parser.add_argument("--allow-stub", action="store_true")
@@ -1069,6 +1093,7 @@ def main(argv: list[str] | None = None) -> None:
             allow_stub=args.allow_stub,
             answer_mode_override=args.answer_mode,
             embedder_override=args.embedder,
+            concurrency=args.concurrency,
             extraction_override=args.extraction,
             kuzu_path_override=args.kuzu_path,
             source_map_override=args.source_map,

@@ -119,6 +119,7 @@ def _product_llm_answer(answerer: Answerer, question: str, packed: Any) -> Answe
 
 
 MAX_GRAPH_FACTS = 8
+INCLUDE_GRAPH_FACTS_IN_PROMPT = False
 
 
 class _CapturingGateway:
@@ -341,9 +342,13 @@ async def ask_incident(
     graph_path: list[dict[str, Any]] = []
     if capturing is not None:
         graph_path = await collect_graph_path(capturing, capturing.last_result, records=records)
-    facts_block = graph_facts_block(graph_path)
-    if facts_block:
-        packed = replace(packed, context_text=f"{packed.context_text}\n\n{facts_block}")
+    # The graph path is returned to the user as the explanation, but NOT added to the
+    # prompt: on the MultiHop-RAG dev split the facts block made the model abstain more
+    # (ablation H, docs in evaluation/product_system.py).
+    if INCLUDE_GRAPH_FACTS_IN_PROMPT:
+        facts_block = graph_facts_block(graph_path)
+        if facts_block:
+            packed = replace(packed, context_text=f"{packed.context_text}\n\n{facts_block}")
 
     use_product_prompt = answerer.mode == "llm" and getattr(answerer, "_completion_fn", None) is None
     effective_model = answerer.model if answerer.mode == "llm" else "stub"

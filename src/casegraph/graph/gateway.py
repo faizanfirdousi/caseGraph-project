@@ -5,6 +5,7 @@ Wraps reads/writes, records raw responses for tests, and isolates Gate 0 surpris
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from bisect import bisect_right
@@ -723,6 +724,7 @@ class GraphGateway:
     _raw: list[RawCall] = field(default_factory=list, repr=False)
     _fast_cache: _RetrievalFastCache | None = field(default=None, repr=False)
     _cached_store: _CachedReadStore | None = field(default=None, repr=False)
+    _retrieve_lock: asyncio.Lock | None = field(default=None, repr=False)
 
     @classmethod
     def from_eval_yaml(
@@ -974,6 +976,21 @@ class GraphGateway:
             "known_at": known_at,
             "strategy": strategy,
         }
+        if self._retrieve_lock is None:
+            self._retrieve_lock = asyncio.Lock()
+        # One traversal at a time: the shared read cache fills itself with bulk scans, and
+        # concurrent cold fills exceed HydraDB's 30 s query timeout. Callers may still run
+        # LLM work concurrently around this.
+        async with self._retrieve_lock:
+            return await self._retrieve_locked(query, args, entity_ids=entity_ids, depth=depth, k=k,
+                                               max_nodes=max_nodes, budget_tokens=budget_tokens,
+                                               as_of=as_of, known_at=known_at, numbered=numbered,
+                                               strategy=strategy, **kwargs)
+
+    async def _retrieve_locked(self, query: str | None, args: dict[str, Any], *, entity_ids: Any,
+                               depth: int, k: int, max_nodes: int, budget_tokens: int, as_of: Any,
+                               known_at: Any, numbered: bool, strategy: str | None,
+                               **kwargs: Any) -> Any:
         try:
             token = _FAST_CTX.set(self._fast_cache) if self._fast_cache is not None else None
             try:

@@ -1,16 +1,14 @@
 """System G: the CaseGraph product pipeline, benchmarked under the same rules as A-F.
 
-G is what the product's Ask does (``reasoning/incident_ask.py``):
+G is what the product's Ask does (``reasoning/incident_ask.py``): candidates are the RRF
+fusion, per document, of BM25 passages and HydraDB/SelfGraph graph-traversal passages.
+Same answer model, prompt, ``context_budget_tokens`` and ``pack_k`` as A-F.
 
-* candidates = RRF fusion of BM25 passages and HydraDB/SelfGraph graph passages,
-  fused per document (the product's ``D+BM25`` retriever);
-* the LLM additionally sees the evidence-backed GRAPH FACTS (entity relations) from
-  the same traversal, so it can connect passages across documents.
-
-Fairness: the same answer model and prompt as A-F; the graph facts are counted
-INSIDE the shared ``context_budget_tokens`` (the passage budget shrinks by their size),
-and the same ``pack_k`` document cap applies. Graph facts are never citable, so the
-citation metrics still score only passage quotes.
+System H (ablation) additionally gives the model the evidence-backed GRAPH FACTS from the
+same traversal, counted INSIDE the shared budget. On the dev split the facts made the model
+abstain more (G-with-facts 0.76 vs 0.79 without, n=100, not significant), so the product
+shows the graph path to the user but does not put it in the prompt. Decided on dev only,
+before the held-out test run.
 """
 
 from __future__ import annotations
@@ -51,12 +49,12 @@ class ProductRetriever:
         capturing: QueryCapturingGateway,
         records: list[PassageRecord],
         *,
-        include_facts: bool = True,
+        include_facts: bool = False,
     ) -> None:
         self.fusion = fusion
         self.capturing = capturing
         self.records = records
-        # False = ablation H: the same BM25+graph retrieval, without the GRAPH FACTS block.
+        # True = ablation H: the same retrieval plus the GRAPH FACTS block in the prompt.
         self.include_facts = include_facts
 
     async def retrieve(self, request: RetrievalRequest) -> list[PassageCandidate]:

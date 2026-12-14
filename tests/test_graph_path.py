@@ -89,7 +89,7 @@ def test_read_graph_build_meta(tmp_path) -> None:
     assert read_graph_build_meta(sm) == {"extraction": "regex", "backend": "kuzu"}
 
 
-def test_system_g_counts_graph_facts_inside_the_shared_budget() -> None:
+def test_system_h_counts_graph_facts_inside_the_shared_budget() -> None:
     from casegraph.evaluation.product_system import ProductRetriever, QueryCapturingGateway, pack_product
     from casegraph.retrieval.packer import pack_candidates
     from casegraph.retrieval.protocol import PassageCandidate
@@ -104,7 +104,7 @@ def test_system_g_counts_graph_facts_inside_the_shared_budget() -> None:
     gw = _FakeGateway({"r1": [NS(source_id="v1", quote="q")], "r2": [NS(source_id="v1", quote="q")]})
     capturing = QueryCapturingGateway(gw)
     capturing.by_query["q?"] = _result()
-    retr = ProductRetriever(None, capturing, [_rec("v1", "d1")])
+    retr = ProductRetriever(None, capturing, [_rec("v1", "d1")], include_facts=True)  # ablation H
     budget = 1200
     packed = asyncio.run(
         pack_product(retr, "q?", cands, budget_tokens=budget, include_header=True,
@@ -159,3 +159,14 @@ def test_local_embedder_uses_query_instruction_and_separate_cache(tmp_path) -> N
     assert not np.allclose(p, q)  # query and passage vectors are cached separately
     emb.encode(["same text"])
     assert eng.calls == ["passage", "query"]  # second passage call served from cache
+
+
+def test_system_g_product_config_sends_no_graph_facts_to_the_model() -> None:
+    from casegraph.evaluation.product_system import ProductRetriever, QueryCapturingGateway
+    from casegraph.reasoning.incident_ask import INCLUDE_GRAPH_FACTS_IN_PROMPT
+
+    capturing = QueryCapturingGateway(_FakeGateway({"r1": [NS(source_id="v1", quote="q")]}))
+    capturing.by_query["q?"] = _result()
+    retr = ProductRetriever(None, capturing, [_rec("v1", "d1")])
+    assert asyncio.run(retr.facts_block("q?")) == ""
+    assert INCLUDE_GRAPH_FACTS_IN_PROMPT is False
