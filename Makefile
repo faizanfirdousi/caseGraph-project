@@ -3,7 +3,7 @@ PIP ?= .venv/bin/pip
 SPLIT ?= dev
 SYSTEMS ?= A,B,C,D,E,F
 
-.PHONY: install hydradb-up hydradb-down gate0 ingest build-graph graph eval eval-fast test lint
+.PHONY: install hydradb-up hydradb-down gate0 ingest build-graph graph eval eval-fast test lint verify check-frozen
 
 install:
 	$(PIP) install -e ".[dev]"
@@ -38,3 +38,9 @@ test:
 
 lint:
 	$(PYTHON) -m ruff check src tests scripts
+
+check-frozen:
+	./scripts/check_frozen.sh
+
+verify: lint test check-frozen
+	@echo "verify: lint + tests + freeze tripwire all green."
