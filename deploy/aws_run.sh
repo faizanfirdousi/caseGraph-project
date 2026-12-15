@@ -26,18 +26,30 @@ docker run -d --name casegraph --restart unless-stopped --network casegraph-net 
   -e CASEGRAPH_TRUSTED_PROXIES=172.16.0.0/12 \
   casegraph:latest
 
-mkdir -p "$HOME/caddy"
-cat > "$HOME/caddy/Caddyfile" <<EOF
-$HOST {
+mkdir -p "$HOME/caddy" 2>/dev/null || true
+CADDYFILE="$HOME/caddy/Caddyfile"
+DESIRED="$HOST {
   encode gzip
   reverse_proxy casegraph:7860
-}
-EOF
-docker rm -f caddy >/dev/null 2>&1 || true
-docker run -d --name caddy --restart unless-stopped --network casegraph-net \
-  -p 80:80 -p 443:443 \
-  -v "$HOME/caddy/Caddyfile:/etc/caddy/Caddyfile:ro" \
-  -v caddy-data:/data \
-  caddy:2
+}"
+# Rewrite the Caddyfile only when it changed. If the file is root-owned (a previous
+# sudo deploy) the write fails; that is fine when the config is already up to date.
+caddy_changed=0
+if [ ! -f "$CADDYFILE" ] || [ "$(cat "$CADDYFILE" 2>/dev/null)" != "$DESIRED" ]; then
+  if printf '%s\n' "$DESIRED" > "$CADDYFILE" 2>/dev/null; then
+    caddy_changed=1
+  else
+    echo "warning: cannot write $CADDYFILE; keeping existing config" >&2
+  fi
+fi
+# Only recreate the proxy when its config changed or it is not running.
+if [ "$caddy_changed" = 1 ] || ! docker inspect caddy >/dev/null 2>&1; then
+  docker rm -f caddy >/dev/null 2>&1 || true
+  docker run -d --name caddy --restart unless-stopped --network casegraph-net \
+    -p 80:80 -p 443:443 \
+    -v "$CADDYFILE:/etc/caddy/Caddyfile:ro" \
+    -v caddy-data:/data \
+    caddy:2
+fi
 
 echo "CaseGraph starting at https://$HOST"
