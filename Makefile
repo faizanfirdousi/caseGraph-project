@@ -3,7 +3,16 @@ PIP ?= .venv/bin/pip
 SPLIT ?= dev
 SYSTEMS ?= A,B,C,D,E,F,G
 
-.PHONY: install hydradb-up hydradb-down gate0 ingest build-graph graph eval eval-fast test lint verify check-frozen product-eval
+.PHONY: data replay-cache install hydradb-up hydradb-down gate0 ingest build-graph graph eval eval-fast test lint verify check-frozen product-eval
+
+# MultiHop-RAG from Hugging Face, SHA-256 verified against the files all numbers used.
+data:
+	./benchmark/scripts/fetch_data.sh
+
+# Cached Bedrock answers of the frozen test run (freeze-v1): replay with no API spend.
+replay-cache:
+	mkdir -p data/cache/llm
+	tar xzf benchmark/llm_cache/freeze-v1-test-answers.tar.gz -C data/cache/llm
 
 install:
 	$(PIP) install -e ".[dev]"
