@@ -37,3 +37,6 @@ data/workspaces/
 .DS_Store
 *.sqlite
 *.sqlite-*
+
+# Personal notes for recording the demo video (not part of the project)
+docs/VIDEO_SCRIPT*.md
