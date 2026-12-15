@@ -1,0 +1,86 @@
+[
+ {
+  "batch": 1,
+  "url": "https://fortune.com/2015/10/15/theranos-blood-tests-wsj/",
+  "publisher": "Fortune",
+  "published_at": "2015-10-15"
+ },
+ {
+  "batch": 1,
+  "url": "https://www.cbsnews.com/news/theranos-disputes-report-that-its-tech-has-problems/",
+  "publisher": "CBS News",
+  "published_at": "2015-10-15"
+ },
+ {
+  "batch": 1,
+  "url": "https://fortune.com/2015/10/22/theranos-journal-story/",
+  "publisher": "Fortune",
+  "published_at": "2015-10-22"
+ },
+ {
+  "batch": 1,
+  "url": "https://www.biospace.com/theranos-refutes-scathing-b-i-wall-street-journal-b-i-about-its-blood-testing-technology",
+  "publisher": "BioSpace",
+  "published_at": "2015-10-16"
+ },
+ {
+  "batch": 2,
+  "url": "https://fortune.com/2016/05/19/theranos-void-edison-results/",
+  "publisher": "Fortune",
+  "published_at": "2016-05-19"
+ },
+ {
+  "batch": 2,
+  "url": "https://www.pbs.org/newshour/health/elizabeth-holmes-theranos-ceo-banned-from-operating-medical-laboratory-for-two-years",
+  "publisher": "PBS NewsHour",
+  "published_at": "2016-07-08"
+ },
+ {
+  "batch": 2,
+  "url": "https://www.cnbc.com/2016/07/08/us-bans-theranos-founder-from-running-lab-for-two-years.html",
+  "publisher": "CNBC",
+  "published_at": "2016-07-08"
+ },
+ {
+  "batch": 3,
+  "url": "https://www.npr.org/sections/thetwo-way/2018/03/15/593809254/sec-charges-theranos-founder-elizabeth-holmes-with-elaborate-years-long-fraud",
+  "publisher": "NPR",
+  "published_at": "2018-03-15"
+ },
+ {
+  "batch": 4,
+  "url": "https://www.nbcnews.com/business/business-news/elizabeth-holmes-sentenced-theranos-trial-rcna57344",
+  "publisher": "NBC News",
+  "published_at": "2022-11-18"
+ },
+ {
+  "batch": 3,
+  "url": "https://www.cnbc.com/2018/06/15/theranos-chief-elizabeth-holmes-arrested-on-federal-criminal-charges-.html",
+  "publisher": "CNBC",
+  "published_at": "2018-06-15"
+ },
+ {
+  "batch": 3,
+  "url": "https://www.cbsnews.com/news/elizabeth-holmes-theranos-founder-ramesh-balwani-charged-today-2018-06-15/",
+  "publisher": "CBS News",
+  "published_at": "2018-06-15"
+ },
+ {
+  "batch": 4,
+  "url": "https://www.npr.org/2022/01/03/1063973490/elizabeth-holmes-trial-verdict-guilty-theranos",
+  "publisher": "NPR",
+  "published_at": "2022-01-03"
+ },
+ {
+  "batch": 4,
+  "url": "https://www.cbsnews.com/news/sunny-balwani-theranos-fraud-conviction-elizabeth-holmes/",
+  "publisher": "CBS News",
+  "published_at": "2022-07-07"
+ },
+ {
+  "batch": 4,
+  "url": "https://www.cnbc.com/2022/07/07/theranos-ex-ceo-sunny-balwani-found-guilty-in-all-12-charges-6-months-after-founder-holmes-conviction.html",
+  "publisher": "CNBC",
+  "published_at": "2022-07-07"
+ }
+]
