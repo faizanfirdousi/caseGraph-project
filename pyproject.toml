@@ -44,6 +44,11 @@ casegraph-gate0 = "casegraph.graph.gateway:main_gate0_check"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+# The numbered SQLite migrations are data files, not a package: ship them in the wheel,
+# or a non-editable install (the deploy image) creates empty case databases.
+[tool.setuptools.package-data]
+casegraph = ["storage/migrations/workspace/*.sql", "storage/migrations/registry/*.sql"]
+
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]

@@ -43,6 +43,10 @@ def apply_migrations(
     conn: sqlite3.Connection, migrations_dir: Path, *, db_path: Path | None = None
 ) -> list[int]:
     """Apply all pending NNNN_*.sql migrations in ascending numeric order."""
+    if not any(migrations_dir.glob("*.sql")):
+        # A missing migrations directory must never silently yield an empty schema
+        # (it did once: the .sql files were not packaged in the wheel).
+        raise RuntimeError(f"no SQL migrations found in {migrations_dir}; is the package installed correctly?")
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA foreign_keys=ON;")
 
